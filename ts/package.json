@@ -8,13 +8,19 @@
     "verify"
   ],
   "scripts": {
-    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "typecheck": "tsc -p tsconfig.json --noEmit && npm --workspace=@pa/web-ui run typecheck",
+    "build": "npm --workspace=@pa/web-ui run build",
+    "dev:control-plane": "tsx packages/control-plane/src/cli.ts",
+    "dev:web-ui": "npm --workspace=@pa/web-ui run dev",
     "verify:01": "tsx verify/verify_01_isolation.ts",
     "verify:02": "tsx verify/verify_02_resource_reuse.ts",
     "verify:03": "tsx verify/verify_03_suspend_resume.ts",
     "verify:04": "tsx verify/verify_04_compute_sharing.ts",
+    "verify:05": "tsx verify/verify_05_agent_and_cron_wake.ts",
+    "verify:06": "tsx verify/verify_06_browser_takeover.ts",
     "verify:07": "tsx verify/verify_07_surrogate_auth_egress.ts",
-    "verify:stage1": "tsx verify/run_all.ts"
+    "verify:all": "tsx verify/run_all.ts",
+    "verify:stage1": "tsx verify/run_all.ts --stage1"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

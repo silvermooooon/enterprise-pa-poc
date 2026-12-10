@@ -81,6 +81,9 @@ func (f *fakeDriver) Info(_ context.Context, id string) (*driver.SandboxInfo, er
 	return &cp, nil
 }
 func (f *fakeDriver) DialControl(_ context.Context, _ string) (net.Conn, error) { return nil, nil }
+func (f *fakeDriver) DialPort(_ context.Context, _ string, _ uint32) (net.Conn, error) {
+	return nil, nil
+}
 func (f *fakeDriver) SetBalloonTargetMiB(_ context.Context, _ string, _ uint64) error {
 	return nil
 }

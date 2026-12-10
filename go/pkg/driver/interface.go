@@ -63,6 +63,7 @@ type SandboxDriver interface {
 	Resume(ctx context.Context, sandboxID string) (*SandboxInfo, error)
 	Info(ctx context.Context, sandboxID string) (*SandboxInfo, error)
 	DialControl(ctx context.Context, sandboxID string) (net.Conn, error)
+	DialPort(ctx context.Context, sandboxID string, port uint32) (net.Conn, error)
 	SetBalloonTargetMiB(ctx context.Context, sandboxID string, targetMiB uint64) error
 	Cleanup(ctx context.Context, sandboxID string) error
 }

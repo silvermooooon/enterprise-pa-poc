@@ -13,6 +13,7 @@ export const CERTS_DIR = path.join(DATA_DIR, "certs");
 
 export const SANDBOXD_BIN = path.join(BIN_DIR, "sandboxd");
 export const SENTINEL_BIN = path.join(BIN_DIR, "sentinel-proxy");
+export const CDP_PROXY_BIN = path.join(BIN_DIR, "cdp-proxy");
 
 export interface AssertionRecord {
   name: string;

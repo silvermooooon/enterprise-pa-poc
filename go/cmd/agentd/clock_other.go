@@ -13,11 +13,15 @@ func setSystemClock(sec, nsec int64) error {
 	return fmt.Errorf("setSystemClock is only supported on linux (got %d.%d)", sec, nsec)
 }
 
-func detachSysProcAttr() *syscall.SysProcAttr {
+func agentSysProcAttr(detach bool) *syscall.SysProcAttr {
 	return &syscall.SysProcAttr{
-		Setsid: true,
+		Setsid: detach,
 	}
 }
+
+func chownAgentFile(_ string) {}
+
+func chownBrowserSocket(_ string) {}
 
 func reapZombies() {}
 

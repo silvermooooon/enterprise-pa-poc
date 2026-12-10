@@ -122,15 +122,16 @@ func (r *StreamingRedactor) redactBytes(in []byte) []byte {
 	return cur
 }
 
-// ScrubResponseHeaders removes Authorization / Set-Cookie headers and replaces any secret
-// reflected in arbitrary response headers.
+// ScrubResponseHeaders removes Authorization headers and, when real vault credentials
+// were injected into the request, strips managed Set-Cookie headers and redacts any
+// secret reflected in arbitrary response headers.
 func ScrubResponseHeaders(hdr http.Header, secrets []string) {
 	hdr.Del("Authorization")
 	hdr.Del("Proxy-Authorization")
-	hdr.Del("Set-Cookie")
 	if len(secrets) == 0 {
 		return
 	}
+	hdr.Del("Set-Cookie")
 	pats := buildSecretPatterns(secrets)
 	for k, vals := range hdr {
 		for i, v := range vals {

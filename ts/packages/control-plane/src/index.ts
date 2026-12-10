@@ -75,6 +75,42 @@ export interface HealthResult {
   guest_time_unix_ms: number;
 }
 
+export interface DirEntry {
+  name: string;
+  is_dir: boolean;
+  size: number;
+  mode: number;
+}
+
+export interface LeaseInfo {
+  lease_id: string;
+  sandbox_id: string;
+  owner: string;
+  expires_at: string;
+}
+
+export interface BrowserCellEndpoint {
+  ok: boolean;
+  cdp_ready: boolean;
+  vnc_ready: boolean;
+  sandbox_mode: string;
+  chromium_pid: number;
+  cdp_bridge_addr: string;
+  vnc_bridge_addr: string;
+  message?: string;
+}
+
+export interface CDPProxyState {
+  mode: "AGENT_ACTIVE" | "PAUSING_AGENT" | "HUMAN_TAKEOVER" | "SYNCING_STATE";
+  blocked_writes: number;
+  blocked_policy: number;
+  scrubbed_events: number;
+  dropped_rfb_inputs: number;
+  modifier_resets_sent: number;
+  upstream_http: string;
+  upstream_vnc: string;
+}
+
 export class SandboxdClient {
   constructor(public readonly baseUrl: string) {}
 
@@ -166,6 +202,74 @@ export class SandboxdClient {
 
   agentHealth(id: string) {
     return this.req<HealthResult>("GET", `/v1/sandboxes/${encodeURIComponent(id)}/health`);
+  }
+
+  listDir(id: string, dirPath: string) {
+    return this.req<{ entries: DirEntry[] }>("POST", `/v1/sandboxes/${encodeURIComponent(id)}/files/list`, {
+      path: dirPath,
+    });
+  }
+
+  acquireLease(id: string, owner: string, ttlSeconds = 60) {
+    return this.req<LeaseInfo>("POST", `/v1/sandboxes/${encodeURIComponent(id)}/leases`, {
+      owner,
+      ttl_seconds: ttlSeconds,
+    });
+  }
+
+  releaseLease(id: string, leaseId: string) {
+    return this.req<{ ok: boolean }>(
+      "DELETE",
+      `/v1/sandboxes/${encodeURIComponent(id)}/leases/${encodeURIComponent(leaseId)}`,
+    );
+  }
+
+  startBrowserCell(id: string) {
+    return this.req<BrowserCellEndpoint>("POST", `/v1/sandboxes/${encodeURIComponent(id)}/browser/start`);
+  }
+
+  restartBrowserCell(id: string) {
+    return this.req<BrowserCellEndpoint>("POST", `/v1/sandboxes/${encodeURIComponent(id)}/browser/restart`);
+  }
+}
+
+export class CDPProxyClient {
+  constructor(public readonly baseUrl: string) {}
+
+  private async req<T>(method: string, route: string, body?: unknown): Promise<T> {
+    const res = await fetch(`${this.baseUrl}${route}`, {
+      method,
+      headers: body !== undefined ? { "Content-Type": "application/json" } : undefined,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    const text = await res.text();
+    if (!res.ok) {
+      throw new Error(`cdp-proxy ${method} ${route} -> ${res.status}: ${text}`);
+    }
+    return (text ? JSON.parse(text) : {}) as T;
+  }
+
+  healthz() {
+    return this.req<{ ok: boolean; mode: string }>("GET", "/healthz");
+  }
+
+  getState() {
+    return this.req<CDPProxyState>("GET", "/v1/state");
+  }
+
+  setMode(mode: CDPProxyState["mode"]) {
+    return this.req<{ mode: string }>("POST", "/v1/mode", { mode });
+  }
+
+  setUpstream(cdpHttpAddr: string, vncTcpAddr: string) {
+    return this.req<{ ok: boolean }>("POST", "/v1/upstream", {
+      cdp_http_addr: cdpHttpAddr,
+      vnc_tcp_addr: vncTcpAddr,
+    });
+  }
+
+  vncWsUrl(): string {
+    return this.baseUrl.replace(/^http/, "ws") + "/vnc";
   }
 }
 

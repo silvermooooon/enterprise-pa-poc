@@ -14,6 +14,10 @@ const (
 	ControlPort uint32 = 5000
 	// EgressPort is the virtio-vsock port where host sandboxd accepts guest HTTP/HTTPS proxy tunnels.
 	EgressPort uint32 = 5001
+	// BrowserCDPPort is the virtio-vsock port where host cdp-proxy connects to guest Browser Cell CDP.
+	BrowserCDPPort uint32 = 5002
+	// BrowserVNCPort is the virtio-vsock port where host RFB gate connects to guest Browser Cell x11vnc.
+	BrowserVNCPort uint32 = 5003
 
 	maxFrameSize = 32 * 1024 * 1024 // 32 MiB
 )
@@ -109,6 +113,15 @@ type StatsResult struct {
 	MemAvailKB      int64  `json:"mem_avail_kb"`
 	LoadAvg         string `json:"load_avg"`
 	GuestTimeUnixMs int64  `json:"guest_time_unix_ms"`
+}
+
+type BrowserCellResult struct {
+	OK          bool   `json:"ok"`
+	CDPReady    bool   `json:"cdp_ready"`
+	VNCReady    bool   `json:"vnc_ready"`
+	SandboxMode string `json:"sandbox_mode"`
+	ChromiumPID int    `json:"chromium_pid"`
+	Message     string `json:"message,omitempty"`
 }
 
 // WriteFrame serializes v as JSON and writes a 4-byte big-endian length-prefixed frame.

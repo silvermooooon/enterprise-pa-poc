@@ -12,7 +12,7 @@
     "types": ["node"]
   },
   "include": [
-    "packages/*/src/**/*.ts",
+    "packages/control-plane/src/**/*.ts",
     "verify/**/*.ts"
   ]
 }

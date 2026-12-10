@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -150,5 +151,79 @@ func TestCDPProxyTakeoverMutexAndCookieScrubbing(t *testing.T) {
 	}
 	if okResp["error"] != nil {
 		t.Fatalf("expected Runtime.evaluate to succeed after handback, got %+v", okResp)
+	}
+}
+
+func TestRFBGateViewOnlyDropAndModifierReset(t *testing.T) {
+	// Mock TCP VNC/RFB server recording received client frames
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen mock vnc: %v", err)
+	}
+	defer ln.Close()
+
+	receivedCh := make(chan []byte, 16)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_, _ = c.Write([]byte("RFB 003.008\n"))
+		buf := make([]byte, 4096)
+		for {
+			n, err := c.Read(buf)
+			if n > 0 {
+				cp := append([]byte(nil), buf[:n]...)
+				receivedCh <- cp
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	cdp := NewCDPProxyFull("", "", ln.Addr().String())
+	srv := httptest.NewServer(cdp.Handler())
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/vnc"
+	ws, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial /vnc: %v", err)
+	}
+	defer ws.Close()
+
+	// Complete RFB handshake: version (12B) + secType (1B) + ClientInit (1B)
+	_, _, _ = ws.ReadMessage()
+	_ = ws.WriteMessage(websocket.BinaryMessage, append([]byte("RFB 003.008\n"), 1, 1))
+	<-receivedCh
+
+	// While in AGENT_ACTIVE (VIEW_ONLY), KeyEvent (type=4, 8B) MUST be dropped at host gate!
+	keyDown := []byte{4, 1, 0, 0, 0, 0, 0, 'a'}
+	_ = ws.WriteMessage(websocket.BinaryMessage, keyDown)
+	// Send FramebufferUpdateRequest (type=3, 10B) which MUST pass
+	fbReq := []byte{3, 0, 0, 0, 0, 0, 0, 10, 0, 10}
+	_ = ws.WriteMessage(websocket.BinaryMessage, fbReq)
+
+	got := <-receivedCh
+	if got[0] != 3 {
+		t.Fatalf("expected VIEW_ONLY gate to drop KeyEvent and forward FramebufferUpdateRequest (3), got msg type %d", got[0])
+	}
+
+	// Switch to HUMAN_TAKEOVER -> KeyEvent MUST pass!
+	_ = cdp.SetMode(ModeHumanTakeover)
+	_ = ws.WriteMessage(websocket.BinaryMessage, keyDown)
+	got2 := <-receivedCh
+	if got2[0] != 4 {
+		t.Fatalf("expected KeyEvent (4) forwarded in HUMAN_TAKEOVER, got %v", got2)
+	}
+
+	// Transition HUMAN_TAKEOVER -> SYNCING_STATE -> MUST inject modifier keyUp + pointer release!
+	_ = cdp.SetMode(ModeSyncingState)
+	resetBytes := <-receivedCh
+	// 8 modifier keyUp events (8*8=64B) + 1 pointer release (6B) = 70B
+	if len(resetBytes) != 70 || resetBytes[0] != 4 || resetBytes[1] != 0 || resetBytes[64] != 5 || resetBytes[65] != 0 {
+		t.Fatalf("expected 70-byte modifier+pointer reset burst, got len=%d bytes=%v", len(resetBytes), resetBytes)
 	}
 }

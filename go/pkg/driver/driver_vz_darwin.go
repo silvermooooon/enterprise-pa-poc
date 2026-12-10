@@ -284,6 +284,10 @@ func (d *AppleVzDriver) Info(ctx context.Context, sandboxID string) (*SandboxInf
 }
 
 func (d *AppleVzDriver) DialControl(ctx context.Context, sandboxID string) (net.Conn, error) {
+	return d.DialPort(ctx, sandboxID, pbvsock.ControlPort)
+}
+
+func (d *AppleVzDriver) DialPort(ctx context.Context, sandboxID string, port uint32) (net.Conn, error) {
 	d.mu.Lock()
 	mvm, ok := d.vms[sandboxID]
 	d.mu.Unlock()
@@ -293,7 +297,7 @@ func (d *AppleVzDriver) DialControl(ctx context.Context, sandboxID string) (net.
 	if mvm.info.State != StateRunning {
 		return nil, fmt.Errorf("sandbox %q is not running (state=%s)", sandboxID, mvm.info.State)
 	}
-	return dialWorkerControl(ctx, mvm.workerSock)
+	return dialWorkerPort(ctx, mvm.workerSock, port)
 }
 
 func (d *AppleVzDriver) SetBalloonTargetMiB(ctx context.Context, sandboxID string, targetMiB uint64) error {
@@ -516,13 +520,17 @@ func workerRPC(ctx context.Context, sockPath, line string) (string, error) {
 }
 
 func dialWorkerControl(ctx context.Context, sockPath string) (net.Conn, error) {
+	return dialWorkerPort(ctx, sockPath, pbvsock.ControlPort)
+}
+
+func dialWorkerPort(ctx context.Context, sockPath string, port uint32) (net.Conn, error) {
 	var dialer net.Dialer
 	conn, err := dialer.DialContext(ctx, "unix", sockPath)
 	if err != nil {
 		return nil, err
 	}
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-	if _, err := io.WriteString(conn, "DIAL\n"); err != nil {
+	if _, err := fmt.Fprintf(conn, "DIAL %d\n", port); err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
@@ -852,8 +860,17 @@ func handleWorkerConn(c net.Conn, vm *vz.VirtualMachine, sockDev *vz.VirtioSocke
 	case line == "PING":
 		_, _ = io.WriteString(c, "OK\n")
 
-	case line == "DIAL":
-		vsConn, err := sockDev.Connect(pbvsock.ControlPort)
+	case line == "DIAL" || strings.HasPrefix(line, "DIAL "):
+		port := pbvsock.ControlPort
+		if strings.HasPrefix(line, "DIAL ") {
+			pVal, pErr := strconv.ParseUint(strings.TrimSpace(strings.TrimPrefix(line, "DIAL ")), 10, 32)
+			if pErr != nil {
+				_, _ = io.WriteString(c, fmt.Sprintf("ERR invalid port: %v\n", pErr))
+				return
+			}
+			port = uint32(pVal)
+		}
+		vsConn, err := sockDev.Connect(port)
 		if err != nil {
 			_, _ = io.WriteString(c, fmt.Sprintf("ERR %v\n", err))
 			return

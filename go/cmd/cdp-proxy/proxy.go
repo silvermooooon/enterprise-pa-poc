@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -32,23 +33,37 @@ var sensitiveHeaders = map[string]bool{
 }
 
 type CDPProxy struct {
-	upstreamURL string
-	upgrader    websocket.Upgrader
+	upstreamURL  string // explicit WS URL (for direct /cdp or unit tests)
+	upstreamHTTP string // host:port of Chromium CDP HTTP+WS bridge (e.g. 127.0.0.1:xxxxx)
+	upstreamVNC  string // host:port of x11vnc RFB TCP bridge
+	upgrader     websocket.Upgrader
 
-	mu             sync.RWMutex
-	mode           ControlMode
-	blockedWrites  int64
-	blockedPolicy  int64
-	scrubbedEvents int64
+	mu                 sync.RWMutex
+	mode               ControlMode
+	blockedWrites      int64
+	blockedPolicy      int64
+	scrubbedEvents     int64
+	droppedRFBInputs   int64
+	modifierResetsSent int64
+
+	rfbMu       sync.Mutex
+	rfbSessions map[*rfbSession]struct{}
 }
 
 func NewCDPProxy(upstreamURL string) *CDPProxy {
+	return NewCDPProxyFull(upstreamURL, "", "")
+}
+
+func NewCDPProxyFull(upstreamWS, upstreamHTTP, upstreamVNC string) *CDPProxy {
 	return &CDPProxy{
-		upstreamURL: upstreamURL,
-		mode:        ModeAgentActive,
+		upstreamURL:  upstreamWS,
+		upstreamHTTP: upstreamHTTP,
+		upstreamVNC:  upstreamVNC,
+		mode:         ModeAgentActive,
 		upgrader: websocket.Upgrader{
 			CheckOrigin: func(r *http.Request) bool { return true },
 		},
+		rfbSessions: make(map[*rfbSession]struct{}),
 	}
 }
 
@@ -62,12 +77,29 @@ func (p *CDPProxy) SetMode(m ControlMode) error {
 	switch m {
 	case ModeAgentActive, ModePausingAgent, ModeHumanTakeover, ModeSyncingState:
 		p.mu.Lock()
+		prev := p.mode
 		p.mode = m
 		p.mu.Unlock()
+		// When leaving HUMAN_TAKEOVER, immediately flush modifier keyUp + pointer release
+		// to every connected RFB session to guarantee zero stuck keys.
+		if prev == ModeHumanTakeover && m != ModeHumanTakeover {
+			p.BroadcastRFBModifierReset()
+		}
 		return nil
 	default:
 		return fmt.Errorf("invalid cdp control mode: %q", m)
 	}
+}
+
+func (p *CDPProxy) SetUpstream(cdpHTTPAddr, vncTCPAddr string) {
+	p.mu.Lock()
+	if cdpHTTPAddr != "" {
+		p.upstreamHTTP = cdpHTTPAddr
+	}
+	if vncTCPAddr != "" {
+		p.upstreamVNC = vncTCPAddr
+	}
+	p.mu.Unlock()
 }
 
 func IsAlwaysBlockedMethod(method string) bool {
@@ -173,10 +205,14 @@ func (p *CDPProxy) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/state", func(w http.ResponseWriter, r *http.Request) {
 		p.mu.RLock()
 		st := map[string]any{
-			"mode":            p.mode,
-			"blocked_writes":  p.blockedWrites,
-			"blocked_policy":  p.blockedPolicy,
-			"scrubbed_events": p.scrubbedEvents,
+			"mode":                 p.mode,
+			"blocked_writes":       p.blockedWrites,
+			"blocked_policy":       p.blockedPolicy,
+			"scrubbed_events":      p.scrubbedEvents,
+			"dropped_rfb_inputs":   p.droppedRFBInputs,
+			"modifier_resets_sent": p.modifierResetsSent,
+			"upstream_http":        p.upstreamHTTP,
+			"upstream_vnc":         p.upstreamVNC,
 		}
 		p.mu.RUnlock()
 		writeCDPJSON(w, http.StatusOK, st)
@@ -195,23 +231,87 @@ func (p *CDPProxy) Handler() http.Handler {
 		}
 		writeCDPJSON(w, http.StatusOK, map[string]any{"mode": p.Mode()})
 	})
+	mux.HandleFunc("POST /v1/upstream", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			CDPHTTPAddr string `json:"cdp_http_addr"`
+			VNCTCPAddr  string `json:"vnc_tcp_addr"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeCDPJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		p.SetUpstream(body.CDPHTTPAddr, body.VNCTCPAddr)
+		writeCDPJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+
+	// Chromium CDP JSON discovery proxy (rewrites webSocketDebuggerUrl to point through cdp-proxy)
+	mux.HandleFunc("/json", p.handleCDPJSON)
+	mux.HandleFunc("/json/", p.handleCDPJSON)
+
+	// CDP Policy & Takeover Mutex WebSocket proxy
 	mux.HandleFunc("/cdp", p.handleWS)
 	mux.HandleFunc("/devtools/", p.handleWS)
+
+	// Host-side RFB/VNC WebSocket Display Gate (VIEW_ONLY vs HUMAN_TAKEOVER + modifier reset)
+	mux.HandleFunc("/vnc", p.handleVNCWS)
 	return mux
 }
 
+func (p *CDPProxy) handleCDPJSON(w http.ResponseWriter, r *http.Request) {
+	p.mu.RLock()
+	httpAddr := p.upstreamHTTP
+	p.mu.RUnlock()
+	if httpAddr == "" {
+		writeCDPJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "upstream cdp http not configured"})
+		return
+	}
+	targetURL := "http://" + httpAddr + r.URL.RequestURI()
+	req, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, nil)
+	if err != nil {
+		writeCDPJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	// Chromium checks Host header on /json endpoints; set localhost:9222
+	req.Host = "127.0.0.1:9222"
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		writeCDPJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+		return
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		writeCDPJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+		return
+	}
+	// Rewrite ws://127.0.0.1:9222/devtools/... -> ws://<proxy-host>/devtools/...
+	rewritten := strings.ReplaceAll(string(body), "ws://127.0.0.1:9222/", "ws://"+r.Host+"/")
+	rewritten = strings.ReplaceAll(rewritten, "ws://localhost:9222/", "ws://"+r.Host+"/")
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(resp.StatusCode)
+	_, _ = io.WriteString(w, rewritten)
+}
+
 func (p *CDPProxy) handleWS(w http.ResponseWriter, r *http.Request) {
+	p.mu.RLock()
 	target := p.upstreamURL
+	httpAddr := p.upstreamHTTP
+	p.mu.RUnlock()
+
 	if q := r.URL.Query().Get("upstream"); q != "" {
 		target = q
+	} else if strings.HasPrefix(r.URL.Path, "/devtools/") && httpAddr != "" {
+		target = "ws://" + httpAddr + r.URL.RequestURI()
 	}
+
 	clientWS, err := p.upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
 	}
 	defer clientWS.Close()
 
-	upstreamWS, _, err := websocket.DefaultDialer.Dial(target, nil)
+	dialHdr := http.Header{"Host": []string{"127.0.0.1:9222"}}
+	upstreamWS, _, err := websocket.DefaultDialer.Dial(target, dialHdr)
 	if err != nil {
 		_ = clientWS.WriteJSON(map[string]any{
 			"error": map[string]any{"code": -32000, "message": "upstream cdp dial failed: " + err.Error()},

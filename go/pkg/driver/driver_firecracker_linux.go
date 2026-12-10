@@ -496,6 +496,10 @@ func (d *FirecrackerDriver) Info(ctx context.Context, sandboxID string) (*Sandbo
 
 // DialControl connects to guest agentd via Firecracker's vsock UDS CONNECT protocol.
 func (d *FirecrackerDriver) DialControl(ctx context.Context, sandboxID string) (net.Conn, error) {
+	return d.DialPort(ctx, sandboxID, pbvsock.ControlPort)
+}
+
+func (d *FirecrackerDriver) DialPort(ctx context.Context, sandboxID string, port uint32) (net.Conn, error) {
 	d.mu.Lock()
 	mvm, ok := d.vms[sandboxID]
 	d.mu.Unlock()
@@ -505,7 +509,7 @@ func (d *FirecrackerDriver) DialControl(ctx context.Context, sandboxID string) (
 	if mvm.info.State != StateRunning {
 		return nil, fmt.Errorf("sandbox %q is not running (state=%s)", sandboxID, mvm.info.State)
 	}
-	return dialFirecrackerVsock(ctx, mvm.vsockUDS, pbvsock.ControlPort)
+	return dialFirecrackerVsock(ctx, mvm.vsockUDS, port)
 }
 
 func (d *FirecrackerDriver) SetBalloonTargetMiB(ctx context.Context, sandboxID string, targetMiB uint64) error {

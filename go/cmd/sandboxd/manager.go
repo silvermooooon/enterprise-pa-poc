@@ -5,7 +5,9 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"log"
+	"net"
 	"path/filepath"
 	"sort"
 	"sync"
@@ -49,11 +51,26 @@ type PoolStats struct {
 	SingleflightShared int64  `json:"singleflight_shared"`
 }
 
+type BrowserCellEndpoint struct {
+	OK            bool   `json:"ok"`
+	CDPReady      bool   `json:"cdp_ready"`
+	VNCReady      bool   `json:"vnc_ready"`
+	SandboxMode   string `json:"sandbox_mode"`
+	ChromiumPID   int    `json:"chromium_pid"`
+	CDPBridgeAddr string `json:"cdp_bridge_addr"`
+	VNCBridgeAddr string `json:"vnc_bridge_addr"`
+	Message       string `json:"message,omitempty"`
+}
+
 type sandboxRecord struct {
-	spec         driver.SandboxSpec
-	info         driver.SandboxInfo
-	lastActiveAt time.Time
-	leases       map[string]*Lease
+	spec          driver.SandboxSpec
+	info          driver.SandboxInfo
+	lastActiveAt  time.Time
+	leases        map[string]*Lease
+	cdpLn         net.Listener
+	vncLn         net.Listener
+	cdpBridgeAddr string
+	vncBridgeAddr string
 }
 
 type Manager struct {
@@ -340,11 +357,18 @@ func (m *Manager) Stop(ctx context.Context, sandboxID string) error {
 func (m *Manager) Delete(ctx context.Context, sandboxID string) error {
 	m.evictMu.Lock()
 	defer m.evictMu.Unlock()
-	err := m.drv.Cleanup(ctx, sandboxID)
 	m.mu.Lock()
+	if rec, ok := m.records[sandboxID]; ok {
+		if rec.cdpLn != nil {
+			_ = rec.cdpLn.Close()
+		}
+		if rec.vncLn != nil {
+			_ = rec.vncLn.Close()
+		}
+	}
 	delete(m.records, sandboxID)
 	m.mu.Unlock()
-	return err
+	return m.drv.Cleanup(ctx, sandboxID)
 }
 
 func (m *Manager) GetInfo(ctx context.Context, sandboxID string) (*driver.SandboxInfo, error) {
@@ -492,6 +516,102 @@ func (m *Manager) CloneDisk(ctx context.Context, goldenPath, dstPath string) (ti
 		goldenPath = filepath.Join(m.cfg.GoldenDir, "rootfs.raw")
 	}
 	return m.drv.CloneDisk(ctx, goldenPath, dstPath)
+}
+
+func (m *Manager) StartBrowserCell(ctx context.Context, sandboxID string, restart bool) (*BrowserCellEndpoint, error) {
+	method := "startBrowserCell"
+	if restart {
+		method = "restartBrowserCell"
+	}
+	var res pbvsock.BrowserCellResult
+	if err := m.CallAgent(ctx, sandboxID, method, nil, &res); err != nil {
+		return nil, err
+	}
+	cdpAddr, vncAddr, err := m.ensureBrowserBridges(sandboxID)
+	if err != nil {
+		return nil, err
+	}
+	return &BrowserCellEndpoint{
+		OK:            res.OK,
+		CDPReady:      res.CDPReady,
+		VNCReady:      res.VNCReady,
+		SandboxMode:   res.SandboxMode,
+		ChromiumPID:   res.ChromiumPID,
+		CDPBridgeAddr: cdpAddr,
+		VNCBridgeAddr: vncAddr,
+		Message:       res.Message,
+	}, nil
+}
+
+func (m *Manager) ensureBrowserBridges(sandboxID string) (string, string, error) {
+	m.mu.Lock()
+	rec, ok := m.records[sandboxID]
+	if !ok {
+		m.mu.Unlock()
+		return "", "", fmt.Errorf("sandbox %q not found", sandboxID)
+	}
+	if rec.cdpLn != nil && rec.vncLn != nil {
+		cdpAddr, vncAddr := rec.cdpBridgeAddr, rec.vncBridgeAddr
+		m.mu.Unlock()
+		return cdpAddr, vncAddr, nil
+	}
+	cdpLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		m.mu.Unlock()
+		return "", "", err
+	}
+	vncLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		_ = cdpLn.Close()
+		m.mu.Unlock()
+		return "", "", err
+	}
+	rec.cdpLn = cdpLn
+	rec.vncLn = vncLn
+	rec.cdpBridgeAddr = cdpLn.Addr().String()
+	rec.vncBridgeAddr = vncLn.Addr().String()
+	cdpAddr, vncAddr := rec.cdpBridgeAddr, rec.vncBridgeAddr
+	m.mu.Unlock()
+
+	go m.servePortBridge(cdpLn, sandboxID, pbvsock.BrowserCDPPort)
+	go m.servePortBridge(vncLn, sandboxID, pbvsock.BrowserVNCPort)
+	return cdpAddr, vncAddr, nil
+}
+
+func (m *Manager) servePortBridge(ln net.Listener, sandboxID string, port uint32) {
+	for {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		go func(client net.Conn) {
+			defer client.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			vsConn, err := m.drv.DialPort(ctx, sandboxID, port)
+			if err != nil {
+				return
+			}
+			defer vsConn.Close()
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				_, _ = io.Copy(vsConn, client)
+				if cw, ok := vsConn.(interface{ CloseWrite() error }); ok {
+					_ = cw.CloseWrite()
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				_, _ = io.Copy(client, vsConn)
+				if cw, ok := client.(interface{ CloseWrite() error }); ok {
+					_ = cw.CloseWrite()
+				}
+			}()
+			wg.Wait()
+		}(c)
+	}
 }
 
 func (m *Manager) ShutdownAll(ctx context.Context) {

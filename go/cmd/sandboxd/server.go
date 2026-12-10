@@ -177,6 +177,22 @@ func buildHTTPHandler(mgr *Manager) http.Handler {
 		}
 		writeResp(w, http.StatusOK, map[string]any{"ok": true, "target_mib": body.TargetMiB})
 	})
+	mux.HandleFunc("POST /v1/sandboxes/{id}/browser/start", func(w http.ResponseWriter, r *http.Request) {
+		ep, err := mgr.StartBrowserCell(r.Context(), r.PathValue("id"), false)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
+		writeResp(w, http.StatusOK, ep)
+	})
+	mux.HandleFunc("POST /v1/sandboxes/{id}/browser/restart", func(w http.ResponseWriter, r *http.Request) {
+		ep, err := mgr.StartBrowserCell(r.Context(), r.PathValue("id"), true)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
+		writeResp(w, http.StatusOK, ep)
+	})
 
 	// Leases
 	mux.HandleFunc("POST /v1/sandboxes/{id}/leases", func(w http.ResponseWriter, r *http.Request) {

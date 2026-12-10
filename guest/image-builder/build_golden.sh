@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 BUILDER_DIR="${ROOT_DIR}/guest/image-builder"
+BROWSER_CELL_DIR="${ROOT_DIR}/guest/browser-cell"
 DATA_DIR="${PA_DATA_DIR:-${ROOT_DIR}/data}"
 CACHE_DIR="${DATA_DIR}/cache/alpine"
 GOLDEN_DIR="${DATA_DIR}/images/golden"
@@ -13,7 +14,7 @@ trap 'rm -rf "${WORK_DIR}"' EXIT
 ALPINE_BRANCH="v3.21"
 ALPINE_VERSION="3.21.10"
 ALPINE_MIRROR="https://dl-cdn.alpinelinux.org/alpine/${ALPINE_BRANCH}"
-ROOTFS_SIZE_MB="${PA_GOLDEN_SIZE_MB:-1024}"
+ROOTFS_SIZE_MB="${PA_GOLDEN_SIZE_MB:-1536}"
 MKFS_EXT4="${MKFS_EXT4:-/opt/homebrew/opt/e2fsprogs/sbin/mkfs.ext4}"
 GO_BIN="${GO_BIN:-/opt/homebrew/bin/go}"
 
@@ -25,7 +26,7 @@ if [ -z "${MKFS_EXT4}" ]; then
   exit 1
 fi
 
-mkdir -p "${CACHE_DIR}/apks" "${GOLDEN_DIR}" "${CERTS_DIR}"
+mkdir -p "${CACHE_DIR}/apks/main" "${CACHE_DIR}/apks/community" "${GOLDEN_DIR}" "${CERTS_DIR}"
 
 # 1. Generate local Sentinel Root CA if missing
 CA_KEY="${CERTS_DIR}/sentinel-ca.key"
@@ -50,26 +51,33 @@ echo "[image-builder] Building static Linux ARM64 agentd..."
     -o "${WORK_DIR}/agentd" ./cmd/agentd
 )
 
-# 3. Fetch Alpine minirootfs & APKINDEX (cached)
+# 3. Fetch Alpine minirootfs & main+community APKINDEX (cached)
 MINIROOTFS_TAR="${CACHE_DIR}/alpine-minirootfs-${ALPINE_VERSION}-aarch64.tar.gz"
 if [ ! -f "${MINIROOTFS_TAR}" ]; then
   echo "[image-builder] Downloading Alpine ${ALPINE_VERSION} aarch64 minirootfs..."
   curl -fsSL "${ALPINE_MIRROR}/releases/aarch64/alpine-minirootfs-${ALPINE_VERSION}-aarch64.tar.gz" -o "${MINIROOTFS_TAR}"
 fi
 
-APKINDEX_TAR="${CACHE_DIR}/APKINDEX-main.tar.gz"
-if [ ! -f "${APKINDEX_TAR}" ]; then
-  echo "[image-builder] Downloading Alpine ${ALPINE_BRANCH} main APKINDEX..."
-  curl -fsSL "${ALPINE_MIRROR}/main/aarch64/APKINDEX.tar.gz" -o "${APKINDEX_TAR}"
-fi
-tar -xzf "${APKINDEX_TAR}" -C "${WORK_DIR}" APKINDEX
+for repo in main community; do
+  idx_tar="${CACHE_DIR}/APKINDEX-${repo}.tar.gz"
+  if [ ! -f "${idx_tar}" ]; then
+    echo "[image-builder] Downloading Alpine ${ALPINE_BRANCH} ${repo} APKINDEX..."
+    curl -fsSL "${ALPINE_MIRROR}/${repo}/aarch64/APKINDEX.tar.gz" -o "${idx_tar}"
+  fi
+  tar -xzf "${idx_tar}" -C "${WORK_DIR}" APKINDEX
+  mv "${WORK_DIR}/APKINDEX" "${WORK_DIR}/APKINDEX-${repo}"
+done
 
 # 4. Download linux-virt kernel APK & extract uncompressed ARM64 Image + modules
-KERNEL_APK_NAME="$(node "${BUILDER_DIR}/resolve_apks.mjs" resolve-apks "${WORK_DIR}/APKINDEX" linux-virt | grep '^linux-virt-')"
-KERNEL_APK="${CACHE_DIR}/apks/${KERNEL_APK_NAME}"
+KERNEL_APK_NAME="$(node "${BUILDER_DIR}/resolve_apks.mjs" resolve-apks "main:${WORK_DIR}/APKINDEX-main" linux-virt | awk '$2 ~ /^linux-virt-/ {print $2; exit}')"
+KERNEL_APK="${CACHE_DIR}/apks/main/${KERNEL_APK_NAME}"
 if [ ! -f "${KERNEL_APK}" ]; then
-  echo "[image-builder] Downloading ${KERNEL_APK_NAME}..."
-  curl -fsSL "${ALPINE_MIRROR}/main/aarch64/${KERNEL_APK_NAME}" -o "${KERNEL_APK}"
+  if [ -f "${CACHE_DIR}/apks/${KERNEL_APK_NAME}" ]; then
+    cp "${CACHE_DIR}/apks/${KERNEL_APK_NAME}" "${KERNEL_APK}"
+  else
+    echo "[image-builder] Downloading ${KERNEL_APK_NAME}..."
+    curl -fsSL "${ALPINE_MIRROR}/main/aarch64/${KERNEL_APK_NAME}" -o "${KERNEL_APK}"
+  fi
 fi
 
 mkdir -p "${WORK_DIR}/kernel"
@@ -86,39 +94,90 @@ ROOTFS_DIR="${WORK_DIR}/rootfs"
 mkdir -p "${ROOTFS_DIR}"
 tar -xzf "${MINIROOTFS_TAR}" -C "${ROOTFS_DIR}"
 
-# Resolve and extract guest packages (bash, curl, jq, coreutils, procps-ng, ca-certificates-bundle, nodejs)
-GUEST_PKGS=(bash curl jq coreutils procps-ng ca-certificates-bundle openssl nodejs)
-echo "[image-builder] Resolving guest APKs: ${GUEST_PKGS[*]}..."
-RESOLVED_APKS=()
-while IFS= read -r line; do
-  [ -n "${line}" ] && RESOLVED_APKS+=("${line}")
-done < <(node "${BUILDER_DIR}/resolve_apks.mjs" resolve-apks "${WORK_DIR}/APKINDEX" "${GUEST_PKGS[@]}")
+# Resolve and download guest + Browser Cell APKs (parallel downloads for speed)
+GUEST_PKGS=(
+  bash curl jq coreutils procps-ng ca-certificates-bundle openssl nodejs
+  chromium xvfb openbox x11vnc nss-tools font-dejavu util-linux dbus
+)
+echo "[image-builder] Resolving guest + Browser Cell APKs..."
+APK_LIST="${WORK_DIR}/apk_list.txt"
+node "${BUILDER_DIR}/resolve_apks.mjs" resolve-apks \
+  "main:${WORK_DIR}/APKINDEX-main,community:${WORK_DIR}/APKINDEX-community" \
+  "${GUEST_PKGS[@]}" > "${APK_LIST}"
 
-for apk in "${RESOLVED_APKS[@]}"; do
-  dest="${CACHE_DIR}/apks/${apk}"
-  if [ ! -f "${dest}" ]; then
-    curl -fsSL "${ALPINE_MIRROR}/main/aarch64/${apk}" -o "${dest}"
+PKG_COUNT="$(wc -l < "${APK_LIST}" | tr -d ' ')"
+echo "[image-builder] Ensuring ${PKG_COUNT} APKs are cached (parallel fetch)..."
+
+# Reuse any previously cached flat APKs from Stage 1
+while read -r repo apk _size; do
+  dest="${CACHE_DIR}/apks/${repo}/${apk}"
+  if [ ! -f "${dest}" ] && [ -f "${CACHE_DIR}/apks/${apk}" ]; then
+    cp "${CACHE_DIR}/apks/${apk}" "${dest}"
   fi
-  tar -xzf "${dest}" -C "${ROOTFS_DIR}" --exclude='.PKGINFO' --exclude='.SIGN.*' --exclude='.pre-*' --exclude='.post-*' --exclude='.trigger' 2>/dev/null || true
-done
+done < "${APK_LIST}"
 
-# 6. Install agentd, Sentinel CA, /sbin/init, and /home/agent workspace
+export ALPINE_MIRROR CACHE_DIR
+awk '{print $1, $2}' "${APK_LIST}" | xargs -P 8 -n 2 sh -c '
+  repo="$1"; apk="$2"
+  dest="${CACHE_DIR}/apks/${repo}/${apk}"
+  if [ ! -f "${dest}" ]; then
+    curl -fsSL "${ALPINE_MIRROR}/${repo}/aarch64/${apk}" -o "${dest}.tmp" && mv "${dest}.tmp" "${dest}"
+  fi
+' _
+
+echo "[image-builder] Extracting ${PKG_COUNT} APKs into rootfs..."
+while read -r repo apk _size; do
+  tar -xzf "${CACHE_DIR}/apks/${repo}/${apk}" -C "${ROOTFS_DIR}" \
+    --exclude='.PKGINFO' --exclude='.SIGN.*' --exclude='.pre-*' --exclude='.post-*' --exclude='.trigger' 2>/dev/null || true
+done < "${APK_LIST}"
+
+# 6. Install agentd, Browser Cell scripts, Sentinel CA, OS users, Chromium policy, /sbin/init
 mkdir -p "${ROOTFS_DIR}/usr/local/bin" \
-         "${ROOTFS_DIR}/home/agent" \
+         "${ROOTFS_DIR}/home/agent/workspace" \
+         "${ROOTFS_DIR}/home/agent/spaces" \
+         "${ROOTFS_DIR}/var/lib/browser-cell/profile" \
+         "${ROOTFS_DIR}/run/browser-cell" \
          "${ROOTFS_DIR}/etc/ssl/certs" \
          "${ROOTFS_DIR}/usr/local/share/ca-certificates" \
+         "${ROOTFS_DIR}/etc/chromium/policies/managed" \
          "${ROOTFS_DIR}/proc" "${ROOTFS_DIR}/sys" "${ROOTFS_DIR}/dev" \
          "${ROOTFS_DIR}/tmp" "${ROOTFS_DIR}/run" "${ROOTFS_DIR}/mnt"
 
 cp "${WORK_DIR}/agentd" "${ROOTFS_DIR}/usr/local/bin/agentd"
-chmod 0755 "${ROOTFS_DIR}/usr/local/bin/agentd"
+cp "${BROWSER_CELL_DIR}/supervisor.sh" "${ROOTFS_DIR}/usr/local/bin/browser-cell-supervisor.sh"
+cp "${BROWSER_CELL_DIR}/browser-cell-start.sh" "${ROOTFS_DIR}/usr/local/bin/browser-cell-start.sh"
+cp "${BROWSER_CELL_DIR}/browser-cell-restart.sh" "${ROOTFS_DIR}/usr/local/bin/browser-cell-restart.sh"
+chmod 0755 \
+  "${ROOTFS_DIR}/usr/local/bin/agentd" \
+  "${ROOTFS_DIR}/usr/local/bin/browser-cell-supervisor.sh" \
+  "${ROOTFS_DIR}/usr/local/bin/browser-cell-start.sh" \
+  "${ROOTFS_DIR}/usr/local/bin/browser-cell-restart.sh"
+
+# Add unprivileged agent (uid=1000) and isolated browser (uid=1001) users
+grep -q '^agent:' "${ROOTFS_DIR}/etc/passwd" || echo "agent:x:1000:1000:Agent:/home/agent:/bin/sh" >> "${ROOTFS_DIR}/etc/passwd"
+grep -q '^browser:' "${ROOTFS_DIR}/etc/passwd" || echo "browser:x:1001:1001:Browser Cell:/var/lib/browser-cell:/bin/sh" >> "${ROOTFS_DIR}/etc/passwd"
+grep -q '^agent:' "${ROOTFS_DIR}/etc/group" || echo "agent:x:1000:" >> "${ROOTFS_DIR}/etc/group"
+grep -q '^browser:' "${ROOTFS_DIR}/etc/group" || echo "browser:x:1001:" >> "${ROOTFS_DIR}/etc/group"
+
+# Chromium enterprise managed policy: force Sentinel proxy, disable QUIC, suppress prompts
+cat > "${ROOTFS_DIR}/etc/chromium/policies/managed/sentinel.json" <<'EOF'
+{
+  "ProxyMode": "fixed_servers",
+  "ProxyServer": "http://127.0.0.1:8080",
+  "QuicAllowed": false,
+  "DefaultBrowserSettingEnabled": false,
+  "PasswordManagerEnabled": false,
+  "TranslateEnabled": false,
+  "SyncDisabled": true,
+  "MetricsReportingEnabled": false
+}
+EOF
 
 # Trust Sentinel Root CA in OS bundle, curl, openssl, and Node
 cp "${CA_CERT}" "${ROOTFS_DIR}/etc/ssl/certs/sentinel-ca.pem"
 cp "${CA_CERT}" "${ROOTFS_DIR}/usr/local/share/ca-certificates/sentinel-ca.crt"
 touch "${ROOTFS_DIR}/etc/ssl/certs/ca-certificates.crt"
 cat "${CA_CERT}" >> "${ROOTFS_DIR}/etc/ssl/certs/ca-certificates.crt"
-# Also append to /etc/ssl/cert.pem if present (Alpine curl/libssl uses /etc/ssl/cert.pem)
 if [ -f "${ROOTFS_DIR}/etc/ssl/cert.pem" ] && [ ! -L "${ROOTFS_DIR}/etc/ssl/cert.pem" ]; then
   cat "${CA_CERT}" >> "${ROOTFS_DIR}/etc/ssl/cert.pem"
 else
@@ -126,7 +185,6 @@ else
   cp "${ROOTFS_DIR}/etc/ssl/certs/ca-certificates.crt" "${ROOTFS_DIR}/etc/ssl/cert.pem"
 fi
 
-# Profile & DNS (explicitly points to loopback; all outbound goes via HTTP_PROXY/vsock)
 cat > "${ROOTFS_DIR}/etc/profile" <<'EOF'
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 export HOME="/home/agent"
@@ -145,7 +203,7 @@ cat > "${ROOTFS_DIR}/etc/hosts" <<'EOF'
 ::1 localhost
 EOF
 
-# Write /sbin/init (PID 1): mounts virtual filesystems, configures hostname & lo, supervises agentd
+# Write /sbin/init (PID 1): mounts virtual filesystems (/dev/shm >= 512M), sets ownership, launches agentd
 rm -f "${ROOTFS_DIR}/sbin/init"
 cat > "${ROOTFS_DIR}/sbin/init" <<'EOF'
 #!/bin/sh
@@ -154,11 +212,22 @@ export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 mount -t proc proc /proc 2>/dev/null || true
 mount -t sysfs sysfs /sys 2>/dev/null || true
 mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
-mkdir -p /dev/pts /dev/shm /run /tmp /home/agent
+mkdir -p /dev/pts /dev/shm /run /tmp /home/agent/workspace /home/agent/spaces /var/lib/browser-cell/profile /run/browser-cell
 mount -t devpts devpts /dev/pts 2>/dev/null || true
-mount -t tmpfs -o size=256M tmpfs /dev/shm 2>/dev/null || true
+mount -t tmpfs -o size=512M tmpfs /dev/shm 2>/dev/null || true
 mount -t tmpfs tmpfs /run 2>/dev/null || true
 chmod 1777 /tmp /dev/shm
+
+# Enforce strict Linux UID/GID isolation between agent (1000) and browser-cell (1001)
+chown -R 1000:1000 /home/agent 2>/dev/null || true
+chown -R 1001:1001 /var/lib/browser-cell 2>/dev/null || true
+chmod 700 /var/lib/browser-cell /var/lib/browser-cell/profile 2>/dev/null || true
+mkdir -p /run/browser-cell
+chown 0:1001 /run/browser-cell 2>/dev/null || true
+chmod 750 /run/browser-cell 2>/dev/null || true
+
+# Enable unprivileged user namespaces for Chromium full sandbox
+sysctl -w kernel.unprivileged_userns_clone=1 >/dev/null 2>&1 || true
 
 # Parse pa.hostname=<name> from kernel cmdline
 HOST="pa-vm"
@@ -176,11 +245,11 @@ ip link set lo up 2>/dev/null || ifconfig lo 127.0.0.1 up 2>/dev/null || true
 # Mount optional persistent user data volume (/dev/vdb) if attached
 if [ -b /dev/vdb ]; then
   mount -t ext4 /dev/vdb /home/agent 2>/dev/null || true
+  chown -R 1000:1000 /home/agent 2>/dev/null || true
 fi
 
-echo "[pa-init] hostname=${HOST} kernel=$(uname -r) ready; launching agentd"
+echo "[pa-init] hostname=${HOST} kernel=$(uname -r) shm=$(df -h /dev/shm | awk 'NR==2{print $2}') ready; launching agentd"
 
-# Supervise agentd while PID 1 stays alive to reap any orphaned background children
 while true; do
   /usr/local/bin/agentd &
   AGENT_PID=$!
@@ -190,22 +259,12 @@ done
 EOF
 chmod 0755 "${ROOTFS_DIR}/sbin/init"
 
-# Pre-populate deterministic runtime cache asset (~180 MiB) so the Golden Image has substantial
-# real allocated blocks on APFS for realistic CoW resource-reuse benchmarking (verify_02).
-mkdir -p "${ROOTFS_DIR}/usr/share/pa-golden"
-if [ ! -f "${CACHE_DIR}/runtime-bundle.bin" ]; then
-  echo "[image-builder] Creating deterministic 180 MiB runtime bundle asset..."
-  openssl rand -out "${CACHE_DIR}/runtime-bundle.bin" $((180 * 1024 * 1024))
-fi
-cp "${CACHE_DIR}/runtime-bundle.bin" "${ROOTFS_DIR}/usr/share/pa-golden/runtime-bundle.bin"
-
 # 7. Build minimal initramfs.cpio.gz with busybox + virtio/vsock/ext4 modules
 echo "[image-builder] Building initramfs.cpio.gz..."
 INITRD_DIR="${WORK_DIR}/initrd"
 mkdir -p "${INITRD_DIR}"/{bin,sbin,dev,proc,sys,newroot,lib/modules}
 cp "${ROOTFS_DIR}/bin/busybox" "${INITRD_DIR}/bin/busybox"
 chmod 0755 "${INITRD_DIR}/bin/busybox"
-# Copy dynamic loader & musl libc needed by Alpine busybox
 mkdir -p "${INITRD_DIR}/lib"
 cp -a "${ROOTFS_DIR}"/lib/ld-musl-*.so.1 "${INITRD_DIR}/lib/"
 for app in sh mount umount switch_root insmod mkdir mknod sleep cat ls echo; do
@@ -280,7 +339,7 @@ chmod 0755 "${INITRD_DIR}/init"
 )
 
 # 8. Build ext4 rootfs.raw using mkfs.ext4 -d
-echo "[image-builder] Creating ${ROOTFS_SIZE_MB} MiB ext4 Golden rootfs.raw..."
+echo "[image-builder] Creating ${ROOTFS_SIZE_MB} MiB ext4 Golden rootfs.raw (with Chromium Browser Cell)..."
 TMP_ROOTFS="${WORK_DIR}/rootfs.raw"
 truncate -s "${ROOTFS_SIZE_MB}M" "${TMP_ROOTFS}"
 "${MKFS_EXT4}" -q -F -L "pa-golden" -d "${ROOTFS_DIR}" "${TMP_ROOTFS}"
@@ -288,13 +347,13 @@ rm -f "${GOLDEN_DIR}/rootfs.raw"
 mv -f "${TMP_ROOTFS}" "${GOLDEN_DIR}/rootfs.raw"
 chmod 0444 "${GOLDEN_DIR}/rootfs.raw"
 
-# Record metadata & SHA-256
 SHA256="$(shasum -a 256 "${GOLDEN_DIR}/rootfs.raw" | awk '{print $1}')"
 cat > "${GOLDEN_DIR}/manifest.json" <<EOF
 {
   "arch": "arm64",
   "kernel_version": "${KVER}",
   "alpine_version": "${ALPINE_VERSION}",
+  "browser_cell": true,
   "rootfs_size_mb": ${ROOTFS_SIZE_MB},
   "rootfs_sha256": "${SHA256}",
   "kernel_path": "${GOLDEN_DIR}/vmlinux-Image",

@@ -22,9 +22,30 @@ func setSystemClock(sec, nsec int64) error {
 	return nil
 }
 
-func detachSysProcAttr() *syscall.SysProcAttr {
-	return &syscall.SysProcAttr{
-		Setsid: true,
+func agentSysProcAttr(detach bool) *syscall.SysProcAttr {
+	attr := &syscall.SysProcAttr{
+		Setsid: detach,
+	}
+	// Run all agent shell commands as unprivileged uid=1000 gid=1000 ("agent"),
+	// isolating them from browser-cell (uid=1001, /var/lib/browser-cell 0700).
+	if syscall.Geteuid() == 0 {
+		attr.Credential = &syscall.Credential{
+			Uid: 1000,
+			Gid: 1000,
+		}
+	}
+	return attr
+}
+
+func chownAgentFile(path string) {
+	if syscall.Geteuid() == 0 {
+		_ = syscall.Chown(path, 1000, 1000)
+	}
+}
+
+func chownBrowserSocket(path string) {
+	if syscall.Geteuid() == 0 {
+		_ = syscall.Chown(path, 0, 1001)
 	}
 }
 
