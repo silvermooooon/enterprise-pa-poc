@@ -7,6 +7,7 @@ import {
   IconChevronDown,
   IconChevronRight,
   IconEdit,
+  IconIncognito,
   IconMore,
   IconPin,
   IconPlus,
@@ -26,7 +27,7 @@ interface SideChatsDrawerProps {
   onTogglePinned: () => void;
   onResize: (nextWidth: number) => void;
   onSelectThread: (threadId: string) => void;
-  onCreateThread: () => Promise<void>;
+  onCreateThread: (incognito?: boolean) => Promise<void>;
   onRenameThread: (threadId: string, title: string) => Promise<void>;
   onPinThread: (threadId: string, nextPinned: boolean) => Promise<void>;
   onArchiveThread: (threadId: string, archived: boolean) => Promise<void>;
@@ -256,16 +257,34 @@ export const SideChatsDrawer: React.FC<SideChatsDrawerProps> = ({
                   {sideExpanded ? <IconChevronDown size={13} /> : <IconChevronRight size={13} />}
                   <span>子对话 · Side chats</span>
                 </button>
-                <button
-                  type="button"
-                  className="icon-btn-sm"
-                  data-testid="hatch-chat-compose"
-                  title="新建子对话"
-                  aria-label="新建子对话"
-                  onClick={() => void onCreateThread()}
-                >
-                  <IconPlus size={15} />
-                </button>
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 2 }}>
+                  <button
+                    type="button"
+                    className="icon-btn-sm"
+                    data-testid="new-incognito-chat"
+                    title="新建无痕对话（不写入记忆）"
+                    aria-label="新建无痕对话"
+                    onClick={() => {
+                      void onCreateThread(true);
+                      if (!pinned) onClose();
+                    }}
+                  >
+                    <IconIncognito size={14} />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn-sm"
+                    data-testid="hatch-chat-compose"
+                    title="新建子对话"
+                    aria-label="新建子对话"
+                    onClick={() => {
+                      void onCreateThread(false);
+                      if (!pinned) onClose();
+                    }}
+                  >
+                    <IconPlus size={15} />
+                  </button>
+                </div>
               </div>
 
               {sideExpanded &&
@@ -286,6 +305,7 @@ export const SideChatsDrawer: React.FC<SideChatsDrawerProps> = ({
                       }}
                     >
                       {t.pinned && <IconPin size={12} />}
+                      {t.incognito && <IconIncognito size={12} />}
                       {renamingId === t.id ? (
                         <input
                           autoFocus

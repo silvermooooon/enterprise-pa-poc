@@ -22,12 +22,14 @@ import {
   IconDownload,
   IconFile,
   IconGlobe,
+  IconIncognito,
   IconMore,
   IconPlus,
   IconReply,
   IconSearch,
   IconShieldAlert,
   IconSidebar,
+  IconSparkles,
   IconStop,
   IconTerminal,
   IconTrash,
@@ -50,6 +52,10 @@ export interface SlashCommandItem {
 }
 
 const SLASH_COMMANDS: SlashCommandItem[] = [
+  { cmd: "/compact", desc: "压缩当前会话上下文，保留关键决策与文件状态", category: "记忆" },
+  { cmd: "/dream", desc: "立即执行离线 Dreaming 记忆整理与 Wiki 断链修复", category: "记忆" },
+  { cmd: "/memory", desc: "打开身份与记忆面板（SOUL / MEMORY / Dream Diary）", category: "记忆" },
+  { cmd: "/track", desc: "打开目标与持续追踪视图（Tracking & Goals）", category: "追踪" },
   { cmd: "/browser", desc: "打开云端浏览器并接管会话", category: "云电脑" },
   { cmd: "/computer", desc: "打开云电脑状态面板与算力控制", category: "云电脑" },
   { cmd: "/cron", desc: "打开目标与 7×24 定时任务", category: "自动化" },
@@ -385,17 +391,26 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
 
       {/* Floating Translucent Pill Top Header */}
       <header className="chat-floating-header">
-        {/* Left: Chat Switcher Pill */}
-        <button
-          type="button"
-          className="floating-pill-btn"
-          data-testid="hatch-chat-switcher"
-          onClick={onToggleSideChats}
-        >
-          <span>{activeThread?.title || "主对话"}</span>
-          {hasUnreadThreads && <span className="nav-row-dot" />}
-          <IconChevronDown size={14} />
-        </button>
+        {/* Left: Chat Switcher Pill + Optional Incognito Pill */}
+        <div style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+          <button
+            type="button"
+            className="floating-pill-btn"
+            data-testid="hatch-chat-switcher"
+            onClick={onToggleSideChats}
+          >
+            {activeThread?.incognito && <IconIncognito size={14} />}
+            <span>{activeThread?.title || "主对话"}</span>
+            {hasUnreadThreads && <span className="nav-row-dot" />}
+            <IconChevronDown size={14} />
+          </button>
+          {activeThread?.incognito && (
+            <span className="incognito-header-pill" data-testid="incognito-header-badge">
+              <IconIncognito size={13} />
+              无痕模式 · 不写入记忆
+            </span>
+          )}
+        </div>
 
         {/* Center: Clickable Agent Avatar + Name + VM Status Pill */}
         <button
@@ -415,6 +430,22 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
 
         {/* Right: Trailing Circular Pills */}
         <div className="chat-trailing-controls" data-testid="hatch-chat-trailing-controls">
+          {turns.length > 0 && (
+            <button
+              type="button"
+              className="context-meter-pill"
+              data-testid="chat-compact-context-btn"
+              onClick={() => onExecuteSlashCommand("/compact")}
+              title="点击压缩早期对话上下文 (/compact)"
+            >
+              <IconSparkles size={12} />
+              <span>
+                {activeThread?.working_context?.working_tokens
+                  ? `${Math.max(1, Math.round(activeThread.working_context.working_tokens / 100) / 10)}k`
+                  : "压缩"}
+              </span>
+            </button>
+          )}
           <button
             type="button"
             className={`floating-circle-btn ${inChatSearchOpen ? "active" : ""}`}
@@ -565,6 +596,42 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
           ) : (
             <>
               {visibleTurns.map((turn) => {
+                const compactionBlock = turn.blocks.find((b) => b.type === "compaction_divider");
+                if (compactionBlock && compactionBlock.type === "compaction_divider") {
+                  return (
+                    <div
+                      key={turn.id}
+                      className="compaction-divider-banner"
+                      data-testid="compaction-divider-banner"
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                        <IconSparkles size={13} />
+                        <strong>已压缩早期对话上下文 · 保留关键决策与文件状态</strong>
+                      </span>
+                      <span style={{ fontFamily: "monospace", fontSize: 11.5 }}>
+                        {compactionBlock.tokens_before} → {compactionBlock.tokens_after} tok · {compactionBlock.messages_compacted} 条
+                      </span>
+                    </div>
+                  );
+                }
+
+                const outboxBlock = turn.blocks.find((b) => b.type === "outbox_notice");
+                if (outboxBlock && outboxBlock.type === "outbox_notice") {
+                  return (
+                    <div
+                      key={turn.id}
+                      className="outbox-notice-card"
+                      data-testid={`outbox-notice-${turn.id}`}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                        <strong>🔔 追踪变化通知 · {outboxBlock.title}</strong>
+                        <span className="status-pill success">Outbox</span>
+                      </div>
+                      <div style={{ color: "var(--text-primary)" }}>{outboxBlock.message}</div>
+                    </div>
+                  );
+                }
+
                 const hasBrowserActivity =
                   turn.takeover_requested || turn.steps.some((s) => s.tool.startsWith("browser_"));
                 const fileArtifacts = turn.artifacts.filter((a) => a.kind === "file");

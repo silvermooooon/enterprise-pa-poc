@@ -19,6 +19,8 @@
     "verify:05": "tsx verify/verify_05_agent_and_cron_wake.ts",
     "verify:06": "tsx verify/verify_06_browser_takeover.ts",
     "verify:07": "tsx verify/verify_07_surrogate_auth_egress.ts",
+    "verify:08": "tsx verify/verify_08_memory_dream_tracking.ts",
+    "verify:memory": "tsx verify/verify_08_memory_dream_tracking.ts",
     "verify:ux": "tsx verify/verify_ux_cases.ts",
     "verify:all": "tsx verify/run_all.ts",
     "verify:stage1": "tsx verify/run_all.ts --stage1"

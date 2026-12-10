@@ -3,7 +3,16 @@ import path from "node:path";
 import { CDPClient, discoverPageTarget } from "./cdp-client.ts";
 import type { BrowserCellEndpoint, CDPProxyClient, SandboxdClient } from "./index.ts";
 import { AGENT_TOOLS, type ChatMessage, type LLMProvider, type LLMUsage } from "./llm.ts";
+import {
+  buildMaskedPromptHistory,
+  compactConversationHistory,
+  estimateHistoryTokens,
+  type CompactionResult,
+  type MemoryManager,
+  type WorkingContextStats,
+} from "./memory.ts";
 import type { ExternalScheduler } from "./scheduler.ts";
+import type { TrackingManager } from "./tracking.ts";
 
 export interface TurnToolTrace {
   tool: string;
@@ -34,7 +43,16 @@ export type TurnContentBlock =
   | { type: "tool_timeline"; steps: TurnStep[] }
   | { type: "artifact"; artifact: TurnArtifact }
   | { type: "space"; artifact: TurnArtifact }
-  | { type: "takeover"; reason: string; status: "PENDING" | "COMPLETED" };
+  | { type: "takeover"; reason: string; status: "PENDING" | "COMPLETED" }
+  | {
+      type: "compaction_divider";
+      mode: "compact" | "reset_handoff";
+      tokens_before: number;
+      tokens_after: number;
+      messages_compacted: number;
+      summary: string;
+    }
+  | { type: "outbox_notice"; source: string; title: string; message: string };
 
 export interface StructuredTurn {
   id: string;
@@ -61,12 +79,14 @@ export interface ThreadSummary {
   user_id: string;
   title: string;
   is_main: boolean;
+  incognito: boolean;
   pinned: boolean;
   archived: boolean;
   unread_count: number;
   created_at: string;
   updated_at: string;
   message_count: number;
+  working_context?: WorkingContextStats;
 }
 
 export interface BrowserTaskInfo {
@@ -173,6 +193,7 @@ interface ThreadState {
   user_id: string;
   title: string;
   is_main: boolean;
+  incognito: boolean;
   pinned: boolean;
   archived: boolean;
   unread_count: number;
@@ -219,6 +240,28 @@ export function describeToolStep(toolName: string, args: Record<string, unknown>
       return "请求人工接管浏览器认证";
     case "schedule_task":
       return `注册 7×24 定时任务 ${String(args.name ?? "")}`;
+    case "schedule_follow_up":
+      return `设定跟进提醒 ${String(args.title ?? "")}`;
+    case "memory_read":
+      return `读取记忆 ${path.posix.basename(String(args.path ?? "MEMORY.md"))}`;
+    case "memory_write":
+      return `写入长期记忆 ${String(args.title ?? args.path ?? "note")}`;
+    case "memory_search":
+      return `检索多层记忆：${String(args.query ?? "").slice(0, 32)}`;
+    case "memory_tag_salience":
+      return `标记关键片段：${String(args.tag ?? "")}`;
+    case "memory_forget":
+      return `移除过时记忆：${String(args.fact_or_path ?? "").slice(0, 32)}`;
+    case "tracker_create":
+      return `创建追踪项 ${String(args.title ?? "")}`;
+    case "tracker_update":
+      return `更新追踪项 ${String(args.id ?? "")}`;
+    case "tracker_check_now":
+      return `立即检查追踪项 ${String(args.id ?? "")}`;
+    case "goal_create":
+      return `创建目标 ${String(args.title ?? "")}`;
+    case "goal_add_subgoal":
+      return `添加子目标 ${String(args.title ?? "")}`;
     default:
       return `调用工具 ${toolName}`;
   }
@@ -311,8 +354,20 @@ export class AgentHarness {
     llm: LLMProvider,
     private readonly cdpProxy?: CDPProxyClient,
     private readonly scheduler?: ExternalScheduler,
+    public readonly memory?: MemoryManager,
+    public readonly tracking?: TrackingManager,
   ) {
     this.llm = llm;
+  }
+
+  getIncognitoThreadIds(userId: string): Set<string> {
+    const map = this.threadsByUser.get(userId);
+    const set = new Set<string>();
+    if (!map) return set;
+    for (const t of map.values()) {
+      if (t.incognito) set.add(t.id);
+    }
+    return set;
   }
 
   setLLMProvider(provider: LLMProvider): void {
@@ -557,6 +612,7 @@ export class AgentHarness {
         user_id: userId,
         title: "主对话",
         is_main: true,
+        incognito: false,
         pinned: true,
         archived: false,
         unread_count: 0,
@@ -581,6 +637,7 @@ export class AgentHarness {
         user_id: userId,
         title: id === "main" ? "主对话" : `子对话`,
         is_main: id === "main",
+        incognito: false,
         pinned: id === "main",
         archived: false,
         unread_count: 0,
@@ -600,12 +657,14 @@ export class AgentHarness {
       user_id: t.user_id,
       title: t.title,
       is_main: t.is_main,
+      incognito: t.incognito,
       pinned: t.pinned,
       archived: t.archived,
       unread_count: t.unread_count,
       created_at: t.created_at,
       updated_at: t.updated_at,
       message_count: t.turns.length,
+      ...(this.memory ? { working_context: this.memory.getWorkingContextStats(t.user_id, t.id, t.history) } : {}),
     };
   }
 
@@ -624,16 +683,18 @@ export class AgentHarness {
     return all.map((t) => this.toThreadSummary(t));
   }
 
-  createThread(userId: string, title?: string): ThreadSummary {
+  createThread(userId: string, title?: string, opts?: { incognito?: boolean }): ThreadSummary {
     const map = this.ensureUserThreads(userId);
     const sideCount = [...map.values()].filter((t) => !t.is_main).length + 1;
-    const id = `side_${crypto.randomBytes(4).toString("hex")}`;
+    const incognito = Boolean(opts?.incognito);
+    const id = `${incognito ? "incog" : "side"}_${crypto.randomBytes(4).toString("hex")}`;
     const now = new Date().toISOString();
     const rec: ThreadState = {
       id,
       user_id: userId,
-      title: title?.trim() || `子对话 #${sideCount}`,
+      title: title?.trim() || (incognito ? `无痕对话 #${sideCount}` : `子对话 #${sideCount}`),
       is_main: false,
+      incognito,
       pinned: false,
       archived: false,
       unread_count: 0,
@@ -644,6 +705,86 @@ export class AgentHarness {
     };
     map.set(id, rec);
     return this.toThreadSummary(rec);
+  }
+
+  compactThread(
+    userId: string,
+    threadId = "main",
+    mode: "compact" | "reset_handoff" = "compact",
+  ): {
+    result: CompactionResult;
+    working_context: WorkingContextStats;
+    turn: StructuredTurn;
+  } {
+    const thread = this.getOrCreateThread(userId, threadId);
+    const result = compactConversationHistory(thread.history, mode);
+    thread.history = result.compacted_history;
+    const stats = this.memory
+      ? this.memory.recordCompaction(userId, threadId, result)
+      : {
+          thread_id: threadId,
+          working_tokens: result.tokens_after,
+          budget_tokens: 32_000,
+          compact_threshold_tokens: 16_000,
+          compaction_count: 1,
+          masked_tool_outputs: 0,
+          last_compacted_at: new Date().toISOString(),
+          last_compaction_summary: result.summary,
+        };
+
+    const now = new Date().toISOString();
+    const dividerTurn: StructuredTurn = {
+      id: `compact_${crypto.randomBytes(4).toString("hex")}`,
+      thread_id: thread.id,
+      user_id: userId,
+      user_prompt: mode === "reset_handoff" ? "/compact reset_handoff" : "/compact",
+      attachments: [],
+      steps: [],
+      reply: `已压缩早期对话上下文 · 保留关键决策与文件状态（${result.tokens_before} → ${result.tokens_after} tokens，压缩 ${result.messages_compacted} 条历史消息）`,
+      artifacts: [],
+      blocks: [
+        {
+          type: "compaction_divider",
+          mode,
+          tokens_before: result.tokens_before,
+          tokens_after: result.tokens_after,
+          messages_compacted: result.messages_compacted,
+          summary: result.summary,
+        },
+      ],
+      takeover_requested: false,
+      provider: this.llm.name,
+      model: this.llm.model,
+      created_at: now,
+      completed_at: now,
+    };
+    thread.turns.push(dividerTurn);
+    thread.updated_at = now;
+    return { result, working_context: stats, turn: dividerTurn };
+  }
+
+  appendOutboxNotice(userId: string, notice: { source: string; title: string; message: string }): StructuredTurn {
+    const thread = this.getOrCreateThread(userId, "main");
+    const now = new Date().toISOString();
+    const turn: StructuredTurn = {
+      id: `outbox_${crypto.randomBytes(4).toString("hex")}`,
+      thread_id: "main",
+      user_id: userId,
+      user_prompt: `[后台监测通知] ${notice.title}`,
+      attachments: [],
+      steps: [],
+      reply: `**${notice.title}**\n\n${notice.message}`,
+      artifacts: [],
+      blocks: [{ type: "outbox_notice", source: notice.source, title: notice.title, message: notice.message }],
+      takeover_requested: false,
+      provider: "outbox",
+      model: "quiet-outbox",
+      created_at: now,
+      completed_at: now,
+    };
+    thread.turns.push(turn);
+    thread.updated_at = now;
+    return turn;
   }
 
   updateThread(
@@ -756,21 +897,25 @@ export class AgentHarness {
 
     if (this.initializedWorkspaces.has(userId)) return;
 
-    const soulCheck = await this.sandboxd.exec(userId, {
-      shell: true,
-      cmd: "test -f /home/agent/SOUL.md && echo OK || echo MISSING",
-    });
-    if (soulCheck.stdout.trim() !== "OK") {
-      await this.sandboxd.writeFile(
-        userId,
-        "/home/agent/SOUL.md",
-        `# Enterprise Personal Agent (${userId})\n\nYou operate inside a dedicated hardware-isolated Linux cloud computer for ${userId}.\n`,
-      );
-      await this.sandboxd.writeFile(
-        userId,
-        "/home/agent/MEMORY.md",
-        `# Long-Term Memory (${userId})\n\n- Workspace initialized at ${new Date().toISOString()}\n`,
-      );
+    if (this.memory) {
+      await this.memory.ensureMemoryLayout(userId);
+    } else {
+      const soulCheck = await this.sandboxd.exec(userId, {
+        shell: true,
+        cmd: "test -f /home/agent/SOUL.md && echo OK || echo MISSING",
+      });
+      if (soulCheck.stdout.trim() !== "OK") {
+        await this.sandboxd.writeFile(
+          userId,
+          "/home/agent/SOUL.md",
+          `# Enterprise Personal Agent (${userId})\n\nYou operate inside a dedicated hardware-isolated Linux cloud computer for ${userId}.\n`,
+        );
+        await this.sandboxd.writeFile(
+          userId,
+          "/home/agent/MEMORY.md",
+          `# Long-Term Memory (${userId})\n\n- Workspace initialized at ${new Date().toISOString()}\n`,
+        );
+      }
     }
     this.initializedWorkspaces.add(userId);
   }
@@ -957,12 +1102,26 @@ export class AgentHarness {
     await this.ensureWorkspaceBootstrapped(userId, (msg) => emit({ event: "status", data: { message: msg } }));
 
     const thread = this.getOrCreateThread(userId, threadId);
-    const history = thread.history;
+    // Auto-compact working memory if token budget threshold is exceeded
+    if (
+      this.memory &&
+      estimateHistoryTokens(thread.history) > this.memory.compactThresholdTokens &&
+      thread.history.length > 6
+    ) {
+      this.compactThread(userId, thread.id, "compact");
+    }
+
+    const activeHistory = thread.history;
     const promptWithAttachments =
       attachments.length > 0 && !prompt.includes(attachments[0])
         ? `${prompt}\n\n[已上传工作区文件: ${attachments.map((a) => `/home/agent/workspace/${a}`).join(", ")}]`
         : prompt;
-    history.push({ role: "user", content: promptWithAttachments });
+    activeHistory.push({ role: "user", content: promptWithAttachments });
+
+    // Load capped top-tier memory context dynamically for LLM calls (<= 200 lines / 25 KB)
+    const memoryContextBlock = this.memory
+      ? await this.memory.buildPromptMemoryContext(userId, thread.id, thread.incognito)
+      : "";
 
     // Auto-title Side Chat on first user message if it still has a generic default title
     if (!thread.is_main && thread.turns.length === 0 && /^(支线对话|子对话)/.test(thread.title) && prompt.trim()) {
@@ -1005,7 +1164,15 @@ export class AgentHarness {
       emit({ event: "status", data: { message: "正在思考…" } });
       let resp;
       try {
-        resp = await this.llm.complete(history, AGENT_TOOLS, { signal: opts?.signal });
+        // Apply observation masking / stale tool-result clearing before sending to LLM
+        const masked = buildMaskedPromptHistory(activeHistory, 3);
+        if (this.memory && masked.maskedCount > 0) {
+          this.memory.recordMasking(userId, thread.id, masked.maskedCount);
+        }
+        const promptMessages: ChatMessage[] = memoryContextBlock
+          ? [masked.messages[0], { role: "system", content: memoryContextBlock }, ...masked.messages.slice(1)]
+          : masked.messages;
+        resp = await this.llm.complete(promptMessages, AGENT_TOOLS, { signal: opts?.signal });
       } catch (err) {
         if (opts?.signal?.aborted) {
           aborted = true;
@@ -1035,7 +1202,7 @@ export class AgentHarness {
 
       if (resp.tool_calls.length === 0) {
         finalReply = resp.content;
-        history.push({
+        activeHistory.push({
           role: "assistant",
           content: finalReply,
           ...(resp.raw_output_items ? { raw_output_items: resp.raw_output_items } : {}),
@@ -1043,7 +1210,7 @@ export class AgentHarness {
         break;
       }
 
-      history.push({
+      activeHistory.push({
         role: "assistant",
         content: resp.content,
         tool_calls: resp.tool_calls,
@@ -1063,6 +1230,7 @@ export class AgentHarness {
         const resultStr = await this.executeTool(
           userId,
           thread.id,
+          thread.incognito,
           tc.name,
           tc.arguments,
           spacesCreated,
@@ -1089,7 +1257,7 @@ export class AgentHarness {
         steps.push(stepObj);
         traces.push({ tool: tc.name, args: tc.arguments, result: resultStr });
         telemetry.tool_calls_executed.push({ turn: turnNumber, tool: tc.name, args: tc.arguments });
-        history.push({ role: "tool", tool_call_id: tc.id, name: tc.name, content: resultStr });
+        activeHistory.push({ role: "tool", tool_call_id: tc.id, name: tc.name, content: resultStr });
 
         emit({
           event: "tool_end",
@@ -1112,7 +1280,7 @@ export class AgentHarness {
 
       if (takeoverRequested) {
         finalReply = `已暂停浏览器自动操作，等待你完成人工接管：${takeoverReason}`;
-        history.push({ role: "assistant", content: finalReply });
+        activeHistory.push({ role: "assistant", content: finalReply });
         break;
       }
     }
@@ -1153,6 +1321,25 @@ export class AgentHarness {
     thread.turns.push(structuredTurn);
     thread.updated_at = completedAt;
 
+    // Append episodic trace for Dreaming replay — STRICTLY SKIPPED for Incognito threads!
+    if (this.memory && !thread.incognito && !aborted) {
+      const toolSummary = steps.length > 0 ? steps.map((s) => `${s.tool}:${s.summary}`).join("; ").slice(0, 260) : undefined;
+      await this.memory
+        .appendEpisode(userId, {
+          thread_id: thread.id,
+          incognito: false,
+          kind: steps.length > 0 ? "tool_verified" : "turn",
+          salience: steps.length > 0 ? 0.68 : 0.45,
+          trust_tier: "user_explicit",
+          tags: [thread.is_main ? "main-session" : "side-chat", ...(steps.length > 0 ? [steps[0].tool] : [])],
+          summary: `${prompt.trim().slice(0, 140)} -> ${finalReply.trim().replace(/\s+/g, " ").slice(0, 160)}`,
+          raw_excerpt: `USER: ${prompt.slice(0, 300)}\nASSISTANT: ${finalReply.slice(0, 300)}`,
+          tool_evidence: toolSummary,
+          verified: steps.some((s) => s.ok),
+        })
+        .catch(() => {});
+    }
+
     emit({ event: "done", data: { turn: structuredTurn } });
 
     return {
@@ -1180,6 +1367,7 @@ export class AgentHarness {
   private async executeTool(
     userId: string,
     threadId: string,
+    incognito: boolean,
     toolName: string,
     args: Record<string, unknown>,
     spacesCreated: string[],
@@ -1291,11 +1479,125 @@ export class AgentHarness {
           if (!this.scheduler) return JSON.stringify({ error: "scheduler not configured" });
           const rec = this.scheduler.create({
             user_id: userId,
+            kind: "schedule",
             name: String(args.name ?? "scheduled-task"),
             prompt: String(args.prompt ?? ""),
             delay_ms: Number(args.delay_ms ?? 5000),
           });
           return JSON.stringify(rec);
+        }
+        case "schedule_follow_up": {
+          if (!this.scheduler) return JSON.stringify({ error: "scheduler not configured" });
+          const rec = this.scheduler.create({
+            user_id: userId,
+            kind: "follow_up",
+            name: String(args.title ?? "follow-up"),
+            prompt: String(args.prompt ?? ""),
+            tracker_id: args.tracker_id ? String(args.tracker_id) : undefined,
+            delay_ms: Math.max(1000, Number(args.delay_seconds ?? 60) * 1000),
+          });
+          return JSON.stringify(rec);
+        }
+        case "memory_read": {
+          if (!this.memory) return JSON.stringify({ error: "memory manager not configured" });
+          const res = await this.memory.readMemoryFile(userId, String(args.path ?? "MEMORY.md"));
+          return JSON.stringify(res);
+        }
+        case "memory_write": {
+          if (!this.memory) return JSON.stringify({ error: "memory manager not configured" });
+          const res = await this.memory.writeMemoryNote(userId, {
+            scope: args.scope === "thread" ? "thread" : "global",
+            thread_id: threadId,
+            incognito,
+            category: (args.category as "rule" | "fact" | "entity" | "preference" | "procedure" | "wiki") ?? "fact",
+            path: args.path ? String(args.path) : undefined,
+            title: args.title ? String(args.title) : undefined,
+            content: String(args.content ?? ""),
+            evidence: args.evidence ? String(args.evidence) : undefined,
+            traps: args.traps ? String(args.traps) : undefined,
+            salience: typeof args.salience === "number" ? args.salience : undefined,
+            trust_tier: "user_explicit",
+            replace: Boolean(args.replace),
+          });
+          return JSON.stringify(res);
+        }
+        case "memory_search": {
+          if (!this.memory) return JSON.stringify({ error: "memory manager not configured" });
+          const hits = await this.memory.search(userId, String(args.query ?? ""), {
+            layers: Array.isArray(args.layers) ? args.layers.map(String) : undefined,
+            limit: typeof args.limit === "number" ? args.limit : 8,
+          });
+          return JSON.stringify({ query: String(args.query ?? ""), hits });
+        }
+        case "memory_tag_salience": {
+          if (!this.memory) return JSON.stringify({ error: "memory manager not configured" });
+          const res = await this.memory.appendEpisode(userId, {
+            thread_id: threadId,
+            incognito,
+            kind: "salience",
+            salience: typeof args.importance === "number" ? args.importance : 0.85,
+            trust_tier: "verified_system",
+            tags: [String(args.tag ?? "general")],
+            summary: String(args.summary ?? ""),
+            raw_excerpt: String(args.evidence ?? args.summary ?? ""),
+            tool_evidence: args.evidence ? String(args.evidence) : undefined,
+            verified: true,
+          });
+          return JSON.stringify(res);
+        }
+        case "memory_forget": {
+          if (!this.memory) return JSON.stringify({ error: "memory manager not configured" });
+          const res = await this.memory.forgetMemory(userId, String(args.fact_or_path ?? ""));
+          return JSON.stringify(res);
+        }
+        case "tracker_create": {
+          if (!this.tracking) return JSON.stringify({ error: "tracking manager not configured" });
+          const item = await this.tracking.create({
+            user_id: userId,
+            kind: "tracking",
+            title: String(args.title ?? "New Tracker"),
+            criteria: args.criteria ? String(args.criteria) : undefined,
+            check_type: (args.check_type as "file" | "command" | "url" | "prompt") ?? "file",
+            check_target: args.check_target ? String(args.check_target) : undefined,
+            notify_on: (args.notify_on as "change_only" | "always" | "threshold") ?? "change_only",
+          });
+          return JSON.stringify(item);
+        }
+        case "tracker_update": {
+          if (!this.tracking) return JSON.stringify({ error: "tracking manager not configured" });
+          const updated = await this.tracking.update(String(args.id ?? ""), {
+            status: args.status as "active" | "needs_attention" | "paused" | "completed" | undefined,
+            momentum: args.momentum ? String(args.momentum) : undefined,
+            criteria: args.criteria ? String(args.criteria) : undefined,
+          });
+          return JSON.stringify(updated ?? { error: "tracker not found" });
+        }
+        case "tracker_check_now": {
+          if (!this.tracking) return JSON.stringify({ error: "tracking manager not configured" });
+          const res = await this.tracking.checkNow(userId, String(args.id ?? ""));
+          return JSON.stringify(res);
+        }
+        case "goal_create": {
+          if (!this.tracking) return JSON.stringify({ error: "tracking manager not configured" });
+          const item = await this.tracking.create({
+            user_id: userId,
+            kind: "goal",
+            title: String(args.title ?? "New Goal"),
+            description: args.description ? String(args.description) : undefined,
+            category: (args.category as "productivity" | "career" | "finance" | "health" | "interests" | "custom") ?? "productivity",
+          });
+          return JSON.stringify(item);
+        }
+        case "goal_add_subgoal": {
+          if (!this.tracking) return JSON.stringify({ error: "tracking manager not configured" });
+          const item = await this.tracking.create({
+            user_id: userId,
+            kind: "goal",
+            parent_id: String(args.parent_id ?? ""),
+            title: String(args.title ?? "Sub-goal"),
+            description: args.description ? String(args.description) : undefined,
+          });
+          return JSON.stringify(item);
         }
         default:
           return JSON.stringify({ error: `unknown tool: ${toolName}` });

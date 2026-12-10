@@ -3,6 +3,8 @@ import type {
   ApprovalRecord,
   BrowserState,
   BrowserTaskInfo,
+  DreamDiaryEntry,
+  MemoryOverviewResponse,
   PoolStats,
   SandboxInfo,
   ScheduleRecord,
@@ -12,15 +14,19 @@ import {
   IconCheck,
   IconChevronDown,
   IconClose,
+  IconEdit,
+  IconFile,
   IconGlobe,
   IconPause,
   IconPlay,
   IconPlus,
   IconRefresh,
+  IconRollback,
   IconShieldAlert,
+  IconSparkles,
 } from "../icons";
 
-export type StatusPanelTab = "activity" | "approvals" | "computer";
+export type StatusPanelTab = "activity" | "approvals" | "computer" | "identity";
 
 interface StatusPanelProps {
   activeTab: StatusPanelTab;
@@ -35,10 +41,16 @@ interface StatusPanelProps {
   pendingApprovals: ApprovalRecord[];
   approvalHistory: ApprovalRecord[];
   activityFeed: Array<{ id: string; source: string; title: string; status: string; time: string; detail?: string }>;
+  memoryOverview: MemoryOverviewResponse | null;
+  dreams: DreamDiaryEntry[];
+  dreamBusy: boolean;
   onVmAction: (action: "start" | "suspend" | "resume") => Promise<void>;
   onOpenBrowserPanel: () => void;
   onStartNewBrowser: () => Promise<void>;
   onOpenAllGoals: () => void;
+  onOpenFile: (path: string, name: string) => void;
+  onTriggerDream: () => Promise<void>;
+  onRollbackDream: (dreamId: string) => Promise<void>;
   onToggleSchedulePause: (id: string, paused: boolean) => Promise<void>;
   onTriggerSchedule: (id: string) => Promise<void>;
   onDecideApproval: (
@@ -46,6 +58,15 @@ interface StatusPanelProps {
     decision: "allow_once" | "allow_always" | "deny",
     scope?: "destination_domain" | "connector",
   ) => Promise<void>;
+}
+
+function formatMuseDate(iso?: string): string {
+  const d = iso ? new Date(iso) : new Date();
+  if (Number.isNaN(d.getTime())) return "01.01.26";
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  const yy = String(d.getFullYear()).slice(-2);
+  return `${mm}.${dd}.${yy}`;
 }
 
 function formatBytesMiB(bytes?: number): string {
@@ -76,16 +97,23 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
   pendingApprovals,
   approvalHistory,
   activityFeed,
+  memoryOverview,
+  dreams,
+  dreamBusy,
   onVmAction,
   onOpenBrowserPanel,
   onStartNewBrowser,
   onOpenAllGoals,
+  onOpenFile,
+  onTriggerDream,
+  onRollbackDream,
   onToggleSchedulePause,
   onTriggerSchedule,
   onDecideApproval,
 }) => {
   const [expandedApprovalId, setExpandedApprovalId] = useState<string | null>(null);
   const [expandedActivityId, setExpandedActivityId] = useState<string | null>(null);
+  const [expandedDreamId, setExpandedDreamId] = useState<string | null>(null);
   const [alwaysMenuId, setAlwaysMenuId] = useState<string | null>(null);
 
   const vmState = (vmInfo?.state ?? "COLD").toUpperCase();
@@ -167,6 +195,16 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
           onClick={() => onTabChange("computer")}
         >
           云电脑
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "identity"}
+          className={`segmented-tab-btn ${activeTab === "identity" ? "active" : ""}`}
+          data-testid="status-tab-identity"
+          onClick={() => onTabChange("identity")}
+        >
+          身份与记忆
         </button>
       </div>
 
@@ -554,6 +592,209 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
                       </div>
                     </div>
                   ))}
+                </div>
+              )}
+            </div>
+          </>
+        )}
+
+        {activeTab === "identity" && (
+          <>
+            {/* Muse HatchStatusIdentityTab: Agent Identity Card */}
+            <div className="identity-agent-card" data-testid="identity-agent-card">
+              <div className="identity-agent-left">
+                <div className="identity-emoji-badge" aria-hidden="true">
+                  🧠
+                </div>
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text-primary)" }}>Enterprise PA</div>
+                  <div style={{ fontSize: 12, color: "var(--text-secondary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    专属隔离云电脑 · 多层记忆与离线做梦整理
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                className="muse-btn sm subtle"
+                onClick={() => onOpenFile("/home/agent/SOUL.md", "SOUL.md")}
+              >
+                <IconEdit size={12} /> 编辑
+              </button>
+            </div>
+
+            {/* Iconic Muse Crimson SOUL & Cobalt-Indigo MEMORY Mesh-Gradient Cards */}
+            <div className="memory-mesh-grid">
+              <button
+                type="button"
+                className="memory-mesh-card soul"
+                data-testid="status-soul-card"
+                onClick={() => onOpenFile("/home/agent/SOUL.md", "SOUL.md")}
+              >
+                <div className="memory-mesh-top">
+                  <span className="memory-mesh-title">SOUL</span>
+                  <span className="memory-mesh-caution">ACCESS WITH CARE</span>
+                </div>
+                <div className="memory-mesh-foot">
+                  <span>{formatMuseDate(memoryOverview?.soul.modified_at)}</span>
+                  <span className="memory-mesh-path">SOUL.md</span>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                className="memory-mesh-card memory"
+                data-testid="status-memory-card"
+                onClick={() => onOpenFile("/home/agent/MEMORY.md", "MEMORY.md")}
+              >
+                <div className="memory-mesh-top">
+                  <span className="memory-mesh-title">MEMORY</span>
+                  <span className="memory-mesh-caution">ACCESS WITH CARE</span>
+                </div>
+                <div className="memory-mesh-foot">
+                  <span>{formatMuseDate(memoryOverview?.memory_md.modified_at)}</span>
+                  <span className="memory-mesh-path">
+                    {memoryOverview?.memory_md.lines ?? 0}/200 行
+                  </span>
+                </div>
+              </button>
+            </div>
+
+            {/* Memory Hierarchy & Dreaming Status Card */}
+            <div className="muse-card" data-testid="identity-dreaming-card">
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                <strong style={{ fontSize: 13 }}>多层记忆预算 & 离线做梦整理</strong>
+                {(memoryOverview?.counts.broken_links ?? 0) > 0 ? (
+                  <span className="status-pill attention">
+                    {memoryOverview?.counts.broken_links} 条断链待修复
+                  </span>
+                ) : (
+                  <span className="status-pill success">图谱健康</span>
+                )}
+              </div>
+
+              <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5, color: "var(--text-secondary)" }}>
+                  <span>MEMORY.md 顶层索引预算</span>
+                  <span style={{ fontFamily: "monospace" }}>
+                    {memoryOverview?.memory_md.lines ?? 0} / {memoryOverview?.memory_md.max_lines ?? 200} 行 ·{" "}
+                    {((memoryOverview?.memory_md.size ?? 0) / 1024).toFixed(1)} / 25 KB
+                  </span>
+                </div>
+                <div className="memory-budget-bar">
+                  <div
+                    className={`memory-budget-fill ${(memoryOverview?.memory_md.lines ?? 0) > 160 ? "warn" : ""}`}
+                    style={{
+                      width: `${Math.min(100, Math.round(((memoryOverview?.memory_md.lines ?? 0) / (memoryOverview?.memory_md.max_lines ?? 200)) * 100))}%`,
+                    }}
+                  />
+                </div>
+              </div>
+
+              <div className="metric-chips-grid">
+                <div className="metric-chip">
+                  <span className="metric-chip-k">知识 Wiki 页面</span>
+                  <span className="metric-chip-v" data-testid="memory-wiki-count">
+                    {memoryOverview?.counts.wiki_pages ?? 0} 页
+                  </span>
+                </div>
+                <div className="metric-chip">
+                  <span className="metric-chip-k">语义笔记 · Notes</span>
+                  <span className="metric-chip-v">{memoryOverview?.counts.notes ?? 0} 篇</span>
+                </div>
+                <div className="metric-chip">
+                  <span className="metric-chip-k">待整理片段</span>
+                  <span className="metric-chip-v">{memoryOverview?.counts.pending_episodes ?? 0} 条</span>
+                </div>
+                <div className="metric-chip">
+                  <span className="metric-chip-k">历史片段总数</span>
+                  <span className="metric-chip-v">{memoryOverview?.counts.episodes ?? 0} 条</span>
+                </div>
+              </div>
+
+              <div style={{ display: "flex", gap: 6 }}>
+                <button
+                  type="button"
+                  className="muse-btn primary"
+                  style={{ flex: 1 }}
+                  disabled={dreamBusy || memoryOverview?.dream_in_progress}
+                  data-testid="dream-now-button"
+                  onClick={() => void onTriggerDream()}
+                >
+                  <IconSparkles size={14} />
+                  <span>{dreamBusy || memoryOverview?.dream_in_progress ? "正在做梦整理…" : "立即做梦整理"}</span>
+                </button>
+                <button
+                  type="button"
+                  className="muse-btn subtle"
+                  data-testid="open-wiki-index-btn"
+                  title="打开知识 Wiki 索引"
+                  onClick={() => onOpenFile("/home/agent/memory/wiki/index.md", "index.md")}
+                >
+                  <IconFile size={14} /> Wiki
+                </button>
+              </div>
+            </div>
+
+            {/* Dream Diary Viewer */}
+            <div>
+              <div className="panel-section-head">
+                <span>做梦整理日志 · Dream Diary ({dreams.length})</span>
+                {dreams[0] && <span style={{ fontSize: 11, color: "var(--text-tertiary)" }}>{timeAgo(dreams[0].finished_at)}</span>}
+              </div>
+              {dreams.length === 0 ? (
+                <div className="muse-card" style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+                  尚未执行离线 Dreaming 整理。点击上方「立即做梦整理」可回放片段、修正事实偏差、修复 Wiki 断链并保持顶层记忆精炼。
+                </div>
+              ) : (
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }} data-testid="dream-diary-list">
+                  {dreams.slice(0, 6).map((d) => {
+                    const isExp = expandedDreamId === d.dream_id;
+                    return (
+                      <div
+                        className="dream-diary-item"
+                        key={d.dream_id}
+                        data-testid={`dream-diary-entry-${d.dream_id}`}
+                      >
+                        <div
+                          style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, cursor: "pointer" }}
+                          onClick={() => setExpandedDreamId(isExp ? null : d.dream_id)}
+                        >
+                          <strong style={{ fontSize: 12.5, color: "var(--text-primary)" }}>
+                            {d.rolled_back ? "已回滚 · " : ""}
+                            {d.trigger === "manual" ? "手动整理" : "自动整理"} · {timeAgo(d.finished_at)}
+                          </strong>
+                          <span className={`status-pill ${d.rolled_back ? "neutral" : "success"}`}>
+                            修正 {d.mistakes_corrected.length} · 链接 {d.links_repaired.length}
+                          </span>
+                        </div>
+                        <div style={{ color: "var(--text-secondary)", lineHeight: "17px" }}>{d.summary}</div>
+                        {isExp && (
+                          <div style={{ display: "flex", flexDirection: "column", gap: 4, paddingTop: 4, borderTop: "1px solid var(--fill-divider)" }}>
+                            <div style={{ fontSize: 11, color: "var(--text-tertiary)", fontFamily: "monospace" }}>
+                              ID: {d.dream_id} · 唤醒自 {d.woke_from_state} · 提升 {d.entries_promoted} / 下沉 {d.entries_demoted}
+                            </div>
+                            {d.mistakes_corrected.map((mc, idx) => (
+                              <div key={idx} style={{ fontSize: 11.5, color: "var(--text-primary)" }}>
+                                ✓ 纠偏：{mc.before} → <strong>{mc.after}</strong>
+                              </div>
+                            ))}
+                            {!d.rolled_back && (
+                              <div style={{ marginTop: 4 }}>
+                                <button
+                                  type="button"
+                                  className="muse-btn sm subtle"
+                                  data-testid={`dream-rollback-${d.dream_id}`}
+                                  onClick={() => void onRollbackDream(d.dream_id)}
+                                >
+                                  <IconRollback size={12} /> 回滚此轮整理
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </div>

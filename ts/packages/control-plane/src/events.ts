@@ -8,7 +8,13 @@ export type UserEventType =
   | "file_updated"
   | "space_updated"
   | "connector_updated"
-  | "settings_updated";
+  | "settings_updated"
+  | "memory_updated"
+  | "dream_started"
+  | "dream_completed"
+  | "tracking_updated"
+  | "outbox_dispatched"
+  | "context_compacted";
 
 export interface UserEventEnvelope {
   id: number;

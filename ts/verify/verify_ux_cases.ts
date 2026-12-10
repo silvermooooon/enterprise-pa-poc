@@ -1027,9 +1027,143 @@ async function main() {
       types: missedEvents.map((e) => e.event),
     });
 
+    // =========================================================================
+    // CASE 9: Bot Status `身份与记忆` Tab (SOUL & MEMORY Mesh Cards + Dream Now + Settings Import/Reset)
+    // =========================================================================
+    // Seed a broken wikilink & verified episode so Dreaming shows rich real consolidation stats in the UI
+    await cp.sandboxd.writeFile(
+      userId,
+      "/home/agent/memory/notes/deploy.md",
+      "# Deploy Notes\n\nProduction region is eu-west-1\nSee [[rollout-guide]]\n",
+    );
+    await cp.memory.appendEpisode(userId, {
+      thread_id: "main",
+      kind: "tool_verified",
+      salience: 0.9,
+      trust_tier: "verified_system",
+      tags: ["deploy"],
+      summary: "Production region is us-east-1 (verified via config)",
+      raw_excerpt: "Production region is us-east-1 (verified via config)",
+      tool_evidence: "verified-config",
+      verified: true,
+    });
+
+    // Open Bot Status Panel -> Identity & Memory 4th tab
+    const statusOpenNow = await chrome.eval<boolean>(`!!document.querySelector('[data-testid="hatch-status-panel"]')`);
+    if (!statusOpenNow) {
+      await chrome.click('[data-testid="hatch-header-agent-pill"]');
+      await chrome.waitFor(`!!document.querySelector('[data-testid="hatch-status-panel"]')`, 5000, "status-open-case9");
+    }
+    await chrome.click('[data-testid="status-tab-identity"]');
+    await chrome.waitFor(
+      `!!document.querySelector('[data-testid="status-soul-card"]') && !!document.querySelector('[data-testid="status-memory-card"]')`,
+      6000,
+      "identity-mesh-cards-visible",
+    );
+
+    // Click crimson SOUL card -> opens /home/agent/SOUL.md in right File Editor Panel
+    await chrome.click('[data-testid="status-soul-card"]');
+    await chrome.waitFor(
+      `document.querySelector('[data-testid="hatch-file-panel-name"]')?.textContent?.trim() === 'SOUL.md'`,
+      6000,
+      "soul-file-opened",
+    );
+
+    // Reopen Identity tab -> click cobalt MEMORY card -> opens /home/agent/MEMORY.md
+    await chrome.click('[data-testid="hatch-header-agent-pill"]');
+    await chrome.waitFor(`!!document.querySelector('[data-testid="status-tab-identity"]')`, 5000, "reopen-status-for-mem");
+    await chrome.click('[data-testid="status-tab-identity"]');
+    await chrome.waitFor(`!!document.querySelector('[data-testid="status-memory-card"]')`, 5000, "memory-card-ready");
+    await chrome.click('[data-testid="status-memory-card"]');
+    await chrome.waitFor(
+      `document.querySelector('[data-testid="hatch-file-panel-name"]')?.textContent?.trim() === 'MEMORY.md'`,
+      6000,
+      "memory-file-opened",
+    );
+
+    // Reopen Identity tab -> click `立即做梦整理` (Dream Now) -> verify Dream Diary renders!
+    await chrome.click('[data-testid="hatch-header-agent-pill"]');
+    await chrome.waitFor(`!!document.querySelector('[data-testid="status-tab-identity"]')`, 5000, "reopen-status-for-dream");
+    await chrome.click('[data-testid="status-tab-identity"]');
+    await chrome.waitFor(`!!document.querySelector('[data-testid="dream-now-button"]')`, 5000, "dream-btn-ready");
+    await chrome.click('[data-testid="dream-now-button"]');
+    await chrome.waitFor(
+      `!!document.querySelector('[data-testid="dream-diary-list"]') && document.querySelector('[data-testid="dream-diary-list"]').innerText.includes('修正 1') && !document.querySelector('[data-testid="dream-now-button"]')?.disabled`,
+      12_000,
+      "dream-diary-rendered-with-correction",
+    );
+    await sleep(300);
+    await chrome.screenshot("shot_09_identity_memory_dreaming.png");
+
+    // Open ⌘, Settings -> `记忆与数据` -> verify Import & Reset controls
+    await chrome.dispatchKey(null, ",", { metaKey: true });
+    await chrome.waitFor(`!!document.querySelector('[data-testid="settings-tab-memory"]')`, 5000, "settings-memory-tab");
+    await chrome.click('[data-testid="settings-tab-memory"]');
+    await chrome.waitFor(
+      `!!document.querySelector('[data-testid="memory-copy-migration-prompt"]') && !!document.querySelector('[data-testid="memory-import-textarea"]') && !!document.querySelector('[data-testid="memory-reset-trigger"]')`,
+      5000,
+      "settings-memory-import-and-reset-visible",
+    );
+    await chrome.click('[data-testid="settings-close-btn"]');
+    await sleep(200);
+    runner.assert("case9_identity_memory_dreaming_and_settings_verified", true, {});
+
+    // =========================================================================
+    // CASE 10: `追踪中 · Tracking` & `目标 · Goals` + Detail Timeline + Incognito + `/compact`
+    // =========================================================================
+    await chrome.click('[data-testid="hatch-nav-goals"]');
+    await chrome.waitFor(
+      `!!document.querySelector('[data-testid="goals-tracking-section"]') && !!document.querySelector('[data-testid="goals-user-section"]')`,
+      6000,
+      "tracking-and-goals-sections-visible",
+    );
+
+    // Click first tracker row -> opens Tracker Detail View with Activity Timeline -> click `立即检查`
+    await chrome.click('[data-testid^="tracker-row-"]');
+    await chrome.waitFor(
+      `!!document.querySelector('[data-testid="tracker-detail-view"]') && !!document.querySelector('[data-testid="tracker-detail-timeline"]')`,
+      5000,
+      "tracker-detail-opened",
+    );
+    await chrome.click('[data-testid="tracker-detail-check-now"]');
+    await chrome.waitFor(
+      `document.querySelector('[data-testid="tracker-detail-value"]')?.textContent?.includes('records=')`,
+      10_000,
+      "tracker-check-observed-real-vm-value",
+    );
+
+    // Open Side Chats drawer -> create an Incognito Side Chat -> verify `无痕模式 · 不写入记忆` badge
+    await chrome.click('[data-testid="hatch-chat-switcher"]');
+    await chrome.waitFor(`!!document.querySelector('[data-testid="new-incognito-chat"]')`, 5000, "incognito-btn-visible");
+    await chrome.click('[data-testid="new-incognito-chat"]');
+    await chrome.waitFor(
+      `document.querySelector('[data-testid="incognito-header-badge"]')?.textContent?.includes('无痕模式')`,
+      5000,
+      "incognito-badge-visible",
+    );
+
+    // Send a message in the Incognito chat and run `/compact` to render inline compaction divider banner!
+    await chrome.fill('[data-testid="composer-input"]', "INCOGNITO_CANARY_UX_CASE10 无痕测试消息");
+    await chrome.click('[data-testid="composer-send-button"]');
+    await chrome.waitFor(
+      `document.body.innerText.includes('不写入任何长期记忆')`,
+      12_000,
+      "incognito-reply-rendered",
+    );
+
+    await chrome.click('[data-testid="chat-compact-context-btn"]');
+    await chrome.waitFor(
+      `document.querySelector('[data-testid="compaction-divider-banner"]')?.textContent?.includes('已压缩早期对话上下文')`,
+      8000,
+      "compaction-divider-rendered",
+    );
+    await sleep(300);
+    await chrome.screenshot("shot_10_tracking_goals_and_incognito.png");
+    runner.assert("case10_tracking_detail_incognito_and_compact_verified", true, {});
+
     // Write UX Verification Report Markdown
     const reportMd = [
-      "# Meta Muse v15.1 Exact Parity — 8-Case Real-VM UX Verification Report",
+      "# Meta Muse v15.1 Exact Parity — 10-Case Real-VM UX Verification Report",
       "",
       `- Generated at: ${new Date().toISOString()}`,
       `- Viewport: 1440×900 @ 2x Retina`,
@@ -1049,7 +1183,7 @@ async function main() {
       } catch {}
     }
 
-    runner.metrics.cases_passed = 8;
+    runner.metrics.cases_passed = 10;
     runner.metrics.screenshots = chrome.savedShots.map((p) => path.basename(p));
     runner.finish();
   } catch (err) {

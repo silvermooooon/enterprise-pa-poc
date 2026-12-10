@@ -24,11 +24,12 @@ This document specifies the strictly decoupled, platform-agnostic Backend API ex
 - `GET /api/v1/settings` → `{ provider, model, api_mode, base_url, auto_suspend_seconds, has_api_key }` (never echoes raw API keys)
 - `PATCH /api/v1/settings` `{ provider?, model?, base_url?, api_key?, api_mode?, auto_suspend_seconds? }` → updated public settings; emits `settings_updated` SSE event.
 
-### Threads / Side Chats (Shared Cloud VM, Isolated Conversation Context)
-- `GET /api/v1/users/:userId/threads?includeArchived=true` (alias `GET /api/v1/threads?includeArchived=true`) → `{ threads: ThreadSummary[] }` (returns pinned `id: "main"`, pinned/active Side Chats, and optionally archived threads with `pinned`, `archived`, `unread_count`, timestamps).
-- `POST /api/v1/users/:userId/threads` (alias `POST /api/v1/threads`) `{ title? }` → `ThreadSummary`
+### Threads / Side Chats (Shared Cloud VM, Isolated Conversation Context & Incognito Mode)
+- `GET /api/v1/users/:userId/threads?includeArchived=true` (alias `GET /api/v1/threads?includeArchived=true`) → `{ threads: ThreadSummary[] }` (returns pinned `id: "main"`, pinned/active Side Chats, `incognito`, `working_context`, and optionally archived threads).
+- `POST /api/v1/users/:userId/threads` (alias `POST /api/v1/threads`) `{ title?, incognito?: boolean }` → `ThreadSummary` (`incognito: true` guarantees zero memory writes and exclusion from Dreaming)
 - `PATCH /api/v1/users/:userId/threads/:threadId` (alias `PATCH /api/v1/threads/:threadId`) `{ title?, pinned?, archived?, unread_count? }` → `ThreadSummary`
 - `DELETE /api/v1/users/:userId/threads/:threadId` (alias `DELETE /api/v1/threads/:threadId`) → `{ ok }`
+- `POST /api/v1/users/:userId/threads/:threadId/compact` (alias `POST /api/v1/threads/:threadId/compact`) `{ mode?: "compact" | "reset_handoff" }` → `{ ok, tokens_before, tokens_after, messages_compacted, summary, working_context, turn }`
 - `GET /api/v1/users/:userId/threads/:threadId/messages` → `{ thread, turns: StructuredTurn[], messages }`
 - `POST /api/v1/users/:userId/threads/:threadId/chat` `{ prompt, attachments? }` → `AgentTurnResult` (synchronous JSON)
 - `POST /api/v1/users/:userId/chat/abort` (alias `POST /api/v1/chat/abort`) `{ thread_id? }` → `{ ok, aborted }`
@@ -38,6 +39,8 @@ This document specifies the strictly decoupled, platform-agnostic Backend API ex
 - `{ type: "markdown", text: string }`
 - `{ type: "takeover", reason: string, status: "PENDING" | "COMPLETED" }`
 - `{ type: "artifact" | "space", artifact: { kind, path, name, preview_url? } }`
+- `{ type: "compaction_divider", mode, tokens_before, tokens_after, messages_compacted, summary }`
+- `{ type: "outbox_notice", source, title, message }`
 
 ### Unified Quick Search
 - `GET /api/v1/users/:userId/search?q=...` (alias `GET /api/v1/search?q=...`) → `{ query, threads, spaces, schedules, files }`
@@ -75,12 +78,34 @@ This document specifies the strictly decoupled, platform-agnostic Backend API ex
 - `POST /api/v1/approvals/:id/approve` → `{ id, status: "APPROVED" }`
 - `POST /api/v1/approvals/:id/deny` → `{ id, status: "DENIED" }`
 
-### External 7×24 Scheduler (`/api/v1/cron` & `/api/v1/schedules`)
-- `GET /api/v1/cron?user_id=...` (alias `GET /api/v1/schedules`) → `{ schedules: ScheduleRecord[], jobs: ScheduleRecord[] }`
-- `POST /api/v1/cron` (alias `POST /api/v1/schedules`) `{ user_id, name, prompt, delay_ms?, interval_ms?, idle_suspend_ms? }` → `ScheduleRecord`
+### External 7×24 Scheduler & Follow-Up Timers (`/api/v1/cron` & `/api/v1/schedules`)
+- `GET /api/v1/cron?user_id=...` (alias `GET /api/v1/schedules`) → `{ schedules: ScheduleRecord[], jobs: ScheduleRecord[] }` (`kind: "schedule" | "follow_up"`)
+- `POST /api/v1/cron` (alias `POST /api/v1/schedules`) `{ user_id, kind?: "schedule" | "follow_up", name, prompt, tracker_id?, delay_ms?, interval_ms?, idle_suspend_ms? }` → `ScheduleRecord`
 - `PATCH /api/v1/cron/:id` (alias `PATCH /api/v1/schedules/:id`) `{ name?, prompt?, delay_ms?, interval_ms?, paused?, enabled? }` → `ScheduleRecord`
-- `POST /api/v1/cron/:id/run` (alias `POST /api/v1/schedules/:id/trigger`) → `ScheduleRunLog` (automatically wakes suspended VM if needed)
+- `POST /api/v1/cron/:id/run` (alias `POST /api/v1/schedules/:id/trigger`) → `ScheduleRunLog` (enqueues through Event Inbox; automatically wakes suspended VM if needed)
 - `DELETE /api/v1/cron/:id` (alias `DELETE /api/v1/schedules/:id`) → `{ ok }`
+
+### Multi-Tier Memory & Offline Dreaming (`/api/v1/memory/*`)
+- `GET /api/v1/memory/overview?user_id=...` → `{ soul, memory_md: { lines, bytes, max_lines: 200, max_bytes: 25600 }, counts, broken_links, files, last_dream, dream_in_progress, dream_config, working_context }`
+- `GET /api/v1/memory/search?user_id=...&q=...` → `{ query, hits: MemorySearchHit[] }` (hybrid BM25 + salience + recency)
+- `POST /api/v1/memory/note` `{ user_id?, scope?, category?, path?, title?, content, evidence?, traps?, salience?, trust_tier?, replace? }` → `{ ok, path, sanitized_warnings? }`
+- `DELETE /api/v1/memory/note?user_id=...&path=...` → `{ ok, removed_paths, updated_paths }`
+- `POST /api/v1/memory/import` `{ user_id?, text, source_name? }` → `{ ok, imported_facts, skipped_transient, skipped_sensitive, note_path, index_stats }`
+- `POST /api/v1/memory/reset` `{ user_id? }` → Muse-parity path-traversal-guarded reset of `MEMORY.md` & `memory/*` (preserving `SOUL.md`, workspace files, spaces, chats, goals) + reindex
+- `POST /api/v1/memory/reindex` `{ user_id? }` → `{ ok, stats, broken_links }`
+- `POST /api/v1/memory/dream` `{ user_id?, trigger?, force? }` → triggers 5-phase offline Dreaming consolidation (wakes suspended VM if needed, serialized via Event Inbox + single-flight Dream Lock), returns `DreamDiaryEntry`
+- `GET /api/v1/memory/dreams?user_id=...` → `{ dreams: DreamDiaryEntry[], dream_in_progress }`
+- `POST /api/v1/memory/dreams/:id/rollback` → surgical 1-click rollback from `/home/agent/memory/.snapshots/<dream_id>/` + reindex
+- `PATCH /api/v1/memory/dream/config` `{ auto_dream_enabled?, min_pending_episodes?, idle_suspend_ms? }` → `DreamConfig`
+
+### Continuous Tracking, Goals, Event Inbox & Quiet Outbox
+- `GET /api/v1/tracking?user_id=...` → `{ tracking: TrackingItem[], goals: TrackingItem[], completed: TrackingItem[], inbox_stats, outbox_stats }`
+- `POST /api/v1/tracking` `{ user_id?, kind: "tracking" | "goal", title, description?, criteria?, category?, parent_id?, check_type?, check_target?, cadence_ms?, notify_on? }` → `TrackingItem`
+- `PATCH /api/v1/tracking/:id` `{ title?, status?, criteria?, momentum?, ... }` → `TrackingItem`
+- `DELETE /api/v1/tracking/:id` → `{ ok }`
+- `POST /api/v1/tracking/:id/check` `{ user_id?, dedup_key? }` → serialized via Event Inbox; wakes suspended VM, performs SHA-256 pre-diffing, evaluates Quiet Outbox materiality & `reported.md` deduplication
+- `GET /api/v1/inbox?user_id=...` → `{ events: InboxEventRecord[], stats }`
+- `GET /api/v1/outbox?user_id=...` → `{ records: OutboxRecord[], stats }`
 
 ## 3. Real-Time SSE Streams
 
@@ -99,7 +124,7 @@ This document specifies the strictly decoupled, platform-agnostic Backend API ex
 ### Per-User Resumable Sync Stream (`GET /api/v1/users/:userId/events` & `GET /api/v1/events`)
 - Response: `text/event-stream; charset=utf-8` with numeric `id: <seq>` per event and periodic `: ping` keepalives.
 - Reconnect with `Last-Event-ID: <seq>` (or `?last_event_id=<seq>`) immediately replays all buffered events with `id > seq`, enabling seamless Mobile background/foreground resume and multi-device sync.
-- Events: `connected`, `vm_state`, `approval_update`, `browser_state`, `schedule_run`, `thread_updated`, `file_updated`, `space_updated`, `connector_updated`, `settings_updated`.
+- Events: `connected`, `vm_state`, `approval_update`, `browser_state`, `schedule_run`, `thread_updated`, `file_updated`, `space_updated`, `connector_updated`, `settings_updated`, `memory_updated`, `dream_started`, `dream_completed`, `tracking_updated`, `outbox_dispatched`, `context_compacted`.
 
 ## 4. Live Browser Pixel & Input Stream (WebSocket)
 

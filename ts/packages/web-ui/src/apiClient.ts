@@ -107,8 +107,10 @@ export interface ScheduleRunLog {
 export interface ScheduleRecord {
   id: string;
   user_id: string;
+  kind?: "schedule" | "follow_up";
   name: string;
   prompt: string;
+  tracker_id?: string;
   delay_ms?: number;
   interval_ms?: number;
   next_run_at?: number;
@@ -175,17 +177,30 @@ export interface OverviewResponse {
   vnc_ws_url: string | null;
 }
 
+export interface WorkingContextStats {
+  thread_id: string;
+  working_tokens: number;
+  budget_tokens: number;
+  compact_threshold_tokens: number;
+  compaction_count: number;
+  masked_tool_outputs: number;
+  last_compacted_at?: string;
+  last_compaction_summary?: string;
+}
+
 export interface ThreadSummary {
   id: string;
   user_id: string;
   title: string;
   is_main: boolean;
+  incognito?: boolean;
   pinned: boolean;
   archived: boolean;
   unread_count: number;
   created_at: string;
   updated_at: string;
   message_count: number;
+  working_context?: WorkingContextStats;
 }
 
 export interface TurnStep {
@@ -211,7 +226,156 @@ export type TurnContentBlock =
   | { type: "tool_timeline"; steps: TurnStep[] }
   | { type: "artifact"; artifact: TurnArtifact }
   | { type: "space"; artifact: TurnArtifact }
-  | { type: "takeover"; reason: string; status: "PENDING" | "COMPLETED" };
+  | { type: "takeover"; reason: string; status: "PENDING" | "COMPLETED" }
+  | {
+      type: "compaction_divider";
+      mode: "compact" | "reset_handoff";
+      tokens_before: number;
+      tokens_after: number;
+      messages_compacted: number;
+      summary: string;
+    }
+  | { type: "outbox_notice"; source: string; title: string; message: string };
+
+export interface MistakeCorrectionRecord {
+  path: string;
+  subject: string;
+  before: string;
+  after: string;
+  evidence_episode_id: string;
+  reason: string;
+}
+
+export interface RepairedLinkRecord {
+  source_path: string;
+  original_target: string;
+  action: "repointed" | "created_page";
+  resolved_path: string;
+}
+
+export interface DreamDiaryEntry {
+  dream_id: string;
+  user_id: string;
+  started_at: string;
+  finished_at: string;
+  trigger: "manual" | "auto" | "scheduled";
+  woke_vm: boolean;
+  woke_from_state: string;
+  episodes_reviewed: number;
+  facts_added: number;
+  mistakes_corrected: MistakeCorrectionRecord[];
+  wiki_pages_updated: string[];
+  links_repaired: RepairedLinkRecord[];
+  entries_promoted: number;
+  entries_demoted: number;
+  secrets_scrubbed: number;
+  injections_blocked: number;
+  memory_md_lines_before: number;
+  memory_md_lines_after: number;
+  memory_md_bytes_after: number;
+  abstraction_ratio: number;
+  snapshot_dir: string;
+  rolled_back?: boolean;
+  rolled_back_at?: string;
+  summary: string;
+}
+
+export interface DreamConfig {
+  auto_dream_enabled: boolean;
+  min_pending_episodes: number;
+  idle_suspend_ms: number;
+}
+
+export interface MemoryOverviewResponse {
+  user_id: string;
+  soul: { path: string; size: number; lines: number; modified_at: string; preview: string };
+  memory_md: {
+    path: string;
+    size: number;
+    lines: number;
+    max_lines: number;
+    max_bytes: number;
+    modified_at: string;
+    preview: string;
+  };
+  counts: {
+    notes: number;
+    wiki_pages: number;
+    broken_links: number;
+    episodes: number;
+    pending_episodes: number;
+    tracking_files: number;
+  };
+  broken_links: Array<{ source_path: string; target: string }>;
+  files: Array<{ path: string; name: string; layer: string; size: number; lines: number; modified_at: string }>;
+  wiki_index_path: string;
+  reported_path: string;
+  last_dream: DreamDiaryEntry | null;
+  dream_in_progress: boolean;
+  dream_config: DreamConfig;
+  working_context: WorkingContextStats;
+}
+
+export interface TrackingTimelineEntry {
+  id: string;
+  ts: string;
+  kind: "created" | "check" | "change" | "suppressed" | "error" | "status_change" | "note";
+  summary: string;
+  value?: string;
+  diff?: string;
+  disposition?: "dispatched" | "suppressed_no_change" | "suppressed_duplicate";
+}
+
+export interface TrackingItem {
+  id: string;
+  user_id: string;
+  kind: "tracking" | "goal";
+  title: string;
+  description?: string;
+  criteria?: string;
+  status: "active" | "needs_attention" | "paused" | "completed";
+  category?: "productivity" | "career" | "finance" | "health" | "interests" | "custom";
+  parent_id?: string;
+  check_type?: "file" | "command" | "url" | "prompt";
+  check_target?: string;
+  cadence_ms?: number;
+  notify_on: "change_only" | "always" | "threshold";
+  last_value?: string;
+  previous_value?: string;
+  last_state_hash?: string;
+  momentum?: string;
+  diff_summary?: string;
+  last_checked_at?: string;
+  last_disposition?: "dispatched" | "suppressed_no_change" | "suppressed_duplicate";
+  consecutive_errors: number;
+  linked_cron_ids: string[];
+  linked_memory_paths: string[];
+  linked_space_slugs: string[];
+  timeline: TrackingTimelineEntry[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TrackingListResponse {
+  tracking: TrackingItem[];
+  goals: TrackingItem[];
+  completed: TrackingItem[];
+  inbox_stats: {
+    total: number;
+    pending: number;
+    processing: number;
+    done: number;
+    failed: number;
+    deduplicated: number;
+    active_worker: boolean;
+  };
+  outbox_stats: {
+    total: number;
+    dispatched: number;
+    suppressed_no_change: number;
+    suppressed_duplicate: number;
+  };
+}
 
 export interface StructuredTurn {
   id: string;
@@ -321,11 +485,35 @@ export const apiClient = {
     );
   },
 
-  createThread(userId: string, title?: string): Promise<ThreadSummary> {
+  createThread(userId: string, title?: string, incognito = false): Promise<ThreadSummary> {
     return reqJson<ThreadSummary>(`/api/v1/users/${encodeURIComponent(userId)}/threads`, {
       method: "POST",
-      body: JSON.stringify(title ? { title } : {}),
+      body: JSON.stringify({ ...(title ? { title } : {}), ...(incognito ? { incognito: true } : {}) }),
     });
+  },
+
+  compactThread(
+    userId: string,
+    threadId: string,
+    mode: "compact" | "reset_handoff" = "compact",
+  ): Promise<{
+    ok: boolean;
+    thread_id: string;
+    mode: string;
+    tokens_before: number;
+    tokens_after: number;
+    messages_compacted: number;
+    summary: string;
+    working_context: WorkingContextStats;
+    turn: StructuredTurn;
+  }> {
+    return reqJson(
+      `/api/v1/users/${encodeURIComponent(userId)}/threads/${encodeURIComponent(threadId)}/compact`,
+      {
+        method: "POST",
+        body: JSON.stringify({ mode }),
+      },
+    );
   },
 
   updateThread(
@@ -584,8 +772,10 @@ export const apiClient = {
 
   createSchedule(payload: {
     user_id: string;
+    kind?: "schedule" | "follow_up";
     name: string;
     prompt: string;
+    tracker_id?: string;
     delay_ms?: number;
     interval_ms?: number;
     idle_suspend_ms?: number;
@@ -619,6 +809,111 @@ export const apiClient = {
     });
   },
 
+  // Stage 7: Memory, Dreaming & Tracking APIs
+  getMemoryOverview(userId: string, threadId = "main"): Promise<MemoryOverviewResponse> {
+    return reqJson<MemoryOverviewResponse>(
+      `/api/v1/memory/overview?user_id=${encodeURIComponent(userId)}&thread_id=${encodeURIComponent(threadId)}`,
+    );
+  },
+
+  searchMemory(userId: string, q: string): Promise<{ query: string; hits: Array<{ path: string; layer: string; title: string; score: number; snippet: string }> }> {
+    return reqJson(`/api/v1/memory/search?user_id=${encodeURIComponent(userId)}&q=${encodeURIComponent(q)}`);
+  },
+
+  importMemory(
+    userId: string,
+    text: string,
+    sourceName?: string,
+  ): Promise<{ ok: boolean; imported_facts: number; skipped_transient: number; skipped_sensitive: number; note_path: string }> {
+    return reqJson(`/api/v1/memory/import?user_id=${encodeURIComponent(userId)}`, {
+      method: "POST",
+      body: JSON.stringify({ user_id: userId, text, source_name: sourceName }),
+    });
+  },
+
+  resetMemory(userId: string): Promise<{ ok: boolean; preserved: string[]; cleared: string[] }> {
+    return reqJson(`/api/v1/memory/reset?user_id=${encodeURIComponent(userId)}`, {
+      method: "POST",
+      body: JSON.stringify({ user_id: userId }),
+    });
+  },
+
+  triggerDream(userId: string, force = true): Promise<DreamDiaryEntry> {
+    return reqJson<DreamDiaryEntry>(`/api/v1/memory/dream?user_id=${encodeURIComponent(userId)}`, {
+      method: "POST",
+      body: JSON.stringify({ user_id: userId, trigger: "manual", force }),
+    });
+  },
+
+  listDreams(userId: string): Promise<{ dreams: DreamDiaryEntry[]; dream_in_progress: boolean }> {
+    return reqJson(`/api/v1/memory/dreams?user_id=${encodeURIComponent(userId)}`);
+  },
+
+  rollbackDream(userId: string, dreamId: string): Promise<{ ok: boolean; dream_id: string; restored_files: string[] }> {
+    return reqJson(`/api/v1/memory/dreams/${encodeURIComponent(dreamId)}/rollback?user_id=${encodeURIComponent(userId)}`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+  },
+
+  updateDreamConfig(userId: string, patch: Partial<DreamConfig>): Promise<DreamConfig> {
+    return reqJson(`/api/v1/memory/dream/config?user_id=${encodeURIComponent(userId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    });
+  },
+
+  listTracking(userId: string): Promise<TrackingListResponse> {
+    return reqJson<TrackingListResponse>(`/api/v1/tracking?user_id=${encodeURIComponent(userId)}`);
+  },
+
+  createTracking(
+    userId: string,
+    payload: {
+      kind: "tracking" | "goal";
+      title: string;
+      description?: string;
+      criteria?: string;
+      category?: TrackingItem["category"];
+      parent_id?: string;
+      check_type?: TrackingItem["check_type"];
+      check_target?: string;
+      notify_on?: TrackingItem["notify_on"];
+    },
+  ): Promise<TrackingItem> {
+    return reqJson<TrackingItem>(`/api/v1/tracking?user_id=${encodeURIComponent(userId)}`, {
+      method: "POST",
+      body: JSON.stringify({ user_id: userId, ...payload }),
+    });
+  },
+
+  updateTracking(
+    userId: string,
+    id: string,
+    patch: Partial<{ title: string; status: TrackingItem["status"]; criteria: string; momentum: string }>,
+  ): Promise<TrackingItem> {
+    return reqJson<TrackingItem>(`/api/v1/tracking/${encodeURIComponent(id)}?user_id=${encodeURIComponent(userId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    });
+  },
+
+  deleteTracking(userId: string, id: string): Promise<{ ok: boolean }> {
+    return reqJson<{ ok: boolean }>(`/api/v1/tracking/${encodeURIComponent(id)}?user_id=${encodeURIComponent(userId)}`, {
+      method: "DELETE",
+    });
+  },
+
+  checkTrackerNow(
+    userId: string,
+    id: string,
+  ): Promise<{ deduplicated: boolean; result?: { tracker: TrackingItem; diff_summary: string; has_material_change: boolean; outbox: { disposition: string } } }> {
+    return reqJson(`/api/v1/tracking/${encodeURIComponent(id)}/check?user_id=${encodeURIComponent(userId)}`, {
+      method: "POST",
+      body: JSON.stringify({ user_id: userId }),
+    });
+  },
+
   subscribeUserEvents(
     userId: string,
     onEvent: (eventType: string, payload: Record<string, unknown>) => void,
@@ -636,6 +931,12 @@ export const apiClient = {
       "space_updated",
       "connector_updated",
       "settings_updated",
+      "memory_updated",
+      "dream_started",
+      "dream_completed",
+      "tracking_updated",
+      "outbox_dispatched",
+      "context_compacted",
     ];
     const listeners = types.map((t) => {
       const fn = (ev: MessageEvent) => {

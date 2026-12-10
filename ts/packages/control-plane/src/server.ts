@@ -1,7 +1,9 @@
 import http from "node:http";
 import path from "node:path";
+import { DreamingEngine } from "./dreaming.ts";
 import { UserEventBus, type UserEventEnvelope } from "./events.ts";
 import { AgentHarness } from "./harness.ts";
+import { EventInbox } from "./inbox.ts";
 import { CDPProxyClient, SandboxdClient, SentinelClient } from "./index.ts";
 import {
   MockLLMProvider,
@@ -10,7 +12,10 @@ import {
   type LLMProvider,
   type OpenAIApiMode,
 } from "./llm.ts";
-import { ExternalScheduler } from "./scheduler.ts";
+import { MemoryManager } from "./memory.ts";
+import { QuietOutbox } from "./outbox.ts";
+import { ExternalScheduler, type TimerKind } from "./scheduler.ts";
+import { TrackingManager, type GoalCategory, type NotifyPolicy, type TrackerCheckType, type TrackingKind, type TrackingStatus } from "./tracking.ts";
 
 export interface ControlPlaneOptions {
   port: number;
@@ -19,7 +24,11 @@ export interface ControlPlaneOptions {
   sentinelAdminUrl?: string;
   cdpProxyUrl?: string;
   scheduleStorePath?: string;
+  inboxStorePath?: string;
+  outboxStorePath?: string;
+  trackingStorePath?: string;
   defaultIdleSuspendMs?: number;
+  compactThresholdTokens?: number;
   llm?: LLMProvider;
 }
 
@@ -28,6 +37,11 @@ export interface RunningControlPlane {
   server: http.Server;
   harness: AgentHarness;
   scheduler: ExternalScheduler;
+  memory: MemoryManager;
+  dreaming: DreamingEngine;
+  inbox: EventInbox;
+  outbox: QuietOutbox;
+  tracking: TrackingManager;
   events: UserEventBus;
   sandboxd: SandboxdClient;
   sentinel?: SentinelClient;
@@ -105,7 +119,64 @@ export async function startControlPlaneServer(opts: ControlPlaneOptions): Promis
     auto_suspend_seconds: Math.max(1, Math.round((opts.defaultIdleSuspendMs ?? 1500) / 1000)),
   };
 
+  const storeBaseDir = opts.scheduleStorePath ? path.dirname(opts.scheduleStorePath) : undefined;
+  const inboxStorePath = opts.inboxStorePath ?? (storeBaseDir ? path.join(storeBaseDir, "inbox.json") : undefined);
+  const outboxStorePath = opts.outboxStorePath ?? (storeBaseDir ? path.join(storeBaseDir, "outbox.json") : undefined);
+  const trackingStorePath = opts.trackingStorePath ?? (storeBaseDir ? path.join(storeBaseDir, "tracking.json") : undefined);
+
   let harnessRef!: AgentHarness;
+  const memory = new MemoryManager(sandboxd, { compactThresholdTokens: opts.compactThresholdTokens });
+  const inbox = new EventInbox(inboxStorePath);
+  const outbox = new QuietOutbox(memory, outboxStorePath, (rec) => {
+    harnessRef?.appendOutboxNotice(rec.user_id, {
+      source: rec.source,
+      title: rec.title,
+      message: rec.message,
+    });
+    events.publish(rec.user_id, "outbox_dispatched", {
+      id: rec.id,
+      source: rec.source,
+      source_id: rec.source_id,
+      title: rec.title,
+      message: rec.message,
+      disposition: rec.disposition,
+    });
+    events.publish(rec.user_id, "thread_updated", { thread_id: "main", action: "outbox_notice" });
+  });
+  const dreaming = new DreamingEngine(
+    sandboxd,
+    memory,
+    inbox,
+    (ev) => {
+      if (ev.kind === "dream_started") {
+        events.publish(ev.user_id, "dream_started", { status: "running" });
+      } else if (ev.kind === "dream_completed") {
+        events.publish(ev.user_id, "dream_completed", { dream: ev.dream });
+        events.publish(ev.user_id, "memory_updated", { source: "dream", dream_id: ev.dream?.dream_id });
+      } else if (ev.kind === "dream_rolled_back") {
+        events.publish(ev.user_id, "memory_updated", { source: "dream_rollback" });
+      }
+    },
+    opts.defaultIdleSuspendMs ?? 1500,
+  );
+  const tracking = new TrackingManager(
+    sandboxd,
+    memory,
+    inbox,
+    outbox,
+    trackingStorePath,
+    (ev) => {
+      events.publish(ev.user_id, "tracking_updated", {
+        kind: ev.kind,
+        id: ev.item.id,
+        item_kind: ev.item.kind,
+        status: ev.item.status,
+        disposition: ev.outbox?.disposition,
+      });
+    },
+    opts.defaultIdleSuspendMs ?? 1500,
+  );
+
   const scheduler = new ExternalScheduler(
     sandboxd,
     async (userId, prompt) => {
@@ -127,8 +198,9 @@ export async function startControlPlaneServer(opts: ControlPlaneOptions): Promis
         events.publish(ev.user_id, "vm_state", { state: "SUSPENDED_WARM", host_rss_bytes: 0, source: "scheduler" });
       }
     },
+    inbox,
   );
-  const harness = new AgentHarness(sandboxd, initialLlm, cdpProxy, scheduler);
+  const harness = new AgentHarness(sandboxd, initialLlm, cdpProxy, scheduler, memory, tracking);
   harnessRef = harness;
   scheduler.start(200);
 
@@ -310,10 +382,48 @@ export async function startControlPlaneServer(opts: ControlPlaneOptions): Promis
       return true;
     }
     if (method === "POST" && sub === "threads") {
-      const body = await readJsonBody<{ title?: string }>(req);
-      const created = harness.createThread(userId, body.title);
-      events.publish(userId, "thread_updated", { thread_id: created.id, action: "created", title: created.title });
+      const body = await readJsonBody<{ title?: string; incognito?: boolean }>(req);
+      const created = harness.createThread(userId, body.title, { incognito: Boolean(body.incognito) });
+      events.publish(userId, "thread_updated", {
+        thread_id: created.id,
+        action: "created",
+        title: created.title,
+        incognito: created.incognito,
+      });
       sendJson(res, 200, created, clientType);
+      return true;
+    }
+
+    const threadCompactMatch = /^threads\/([^/]+)\/compact$/.exec(sub);
+    if (method === "POST" && threadCompactMatch) {
+      const threadId = decodeURIComponent(threadCompactMatch[1]);
+      const body = await readJsonBody<{ mode?: "compact" | "reset_handoff" }>(req);
+      const mode = body.mode === "reset_handoff" ? "reset_handoff" : "compact";
+      const compacted = harness.compactThread(userId, threadId, mode);
+      events.publish(userId, "context_compacted", {
+        thread_id: threadId,
+        mode,
+        tokens_before: compacted.result.tokens_before,
+        tokens_after: compacted.result.tokens_after,
+        messages_compacted: compacted.result.messages_compacted,
+      });
+      events.publish(userId, "thread_updated", { thread_id: threadId, action: "compacted" });
+      sendJson(
+        res,
+        200,
+        {
+          ok: true,
+          thread_id: threadId,
+          mode,
+          tokens_before: compacted.result.tokens_before,
+          tokens_after: compacted.result.tokens_after,
+          messages_compacted: compacted.result.messages_compacted,
+          summary: compacted.result.summary,
+          working_context: compacted.working_context,
+          turn: compacted.turn,
+        },
+        clientType,
+      );
       return true;
     }
 
@@ -567,7 +677,294 @@ export async function startControlPlaneServer(opts: ControlPlaneOptions): Promis
       const fp = String(body.path ?? "");
       const out = await sandboxd.writeFile(userId, fp, String(body.content ?? ""));
       events.publish(userId, "file_updated", { action: "saved", path: fp, size: out.written });
+      if (fp === "/home/agent/MEMORY.md" || fp === "/home/agent/SOUL.md" || fp.startsWith("/home/agent/memory/")) {
+        await memory.reindex(userId).catch(() => {});
+        events.publish(userId, "memory_updated", { action: "file_saved", path: fp });
+      }
       sendJson(res, 200, { path: fp, ...out }, clientType);
+      return true;
+    }
+
+    // =========================================================================
+    // Stage 7: Multi-Tier Memory, Dreaming, Tracking, Event Inbox & Quiet Outbox
+    // =========================================================================
+    if (method === "GET" && sub === "memory/overview") {
+      await harness.ensureWorkspaceBootstrapped(userId);
+      const ov = await memory.getOverview(userId);
+      const dreams = await dreaming.listDreamDiary(userId, 10);
+      const threadId = url.searchParams.get("thread_id") || "main";
+      const workingContext = memory.getWorkingContextStats(userId, threadId, harness.getHistory(userId, threadId));
+      sendJson(
+        res,
+        200,
+        {
+          ...ov,
+          last_dream: dreams[0] ?? dreaming.getLastDream(userId),
+          dream_in_progress: dreaming.isDreaming(userId),
+          dream_config: dreaming.getConfig(userId),
+          working_context: workingContext,
+        },
+        clientType,
+      );
+      return true;
+    }
+
+    if (method === "GET" && sub === "memory/search") {
+      await harness.ensureWorkspaceBootstrapped(userId);
+      const q = url.searchParams.get("q") ?? "";
+      const layersParam = url.searchParams.get("layers");
+      const layers = layersParam ? layersParam.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
+      const limit = Number(url.searchParams.get("limit") ?? 10) || 10;
+      const hits = await memory.search(userId, q, { layers, limit });
+      sendJson(res, 200, { query: q, hits }, clientType);
+      return true;
+    }
+
+    if (method === "POST" && sub === "memory/note") {
+      const body = await readJsonBody<{
+        user_id?: string;
+        scope?: "global" | "thread";
+        thread_id?: string;
+        category?: "rule" | "fact" | "entity" | "preference" | "procedure" | "wiki";
+        path?: string;
+        title?: string;
+        content?: string;
+        evidence?: string;
+        traps?: string;
+        salience?: number;
+        trust_tier?: "user_explicit" | "verified_system" | "external_untrusted";
+        replace?: boolean;
+      }>(req);
+      const uid = body.user_id || userId;
+      await harness.ensureWorkspaceBootstrapped(uid);
+      const out = await memory.writeMemoryNote(uid, {
+        scope: body.scope,
+        thread_id: body.thread_id,
+        category: body.category,
+        path: body.path,
+        title: body.title,
+        content: String(body.content ?? ""),
+        evidence: body.evidence,
+        traps: body.traps,
+        salience: body.salience,
+        trust_tier: body.trust_tier ?? "user_explicit",
+        replace: body.replace,
+      });
+      if (!out.ok) {
+        sendJson(res, 400, out, clientType);
+        return true;
+      }
+      events.publish(uid, "memory_updated", { action: "note_written", path: out.path });
+      sendJson(res, 200, out, clientType);
+      return true;
+    }
+
+    if (method === "DELETE" && sub === "memory/note") {
+      await harness.ensureWorkspaceBootstrapped(userId);
+      const target = url.searchParams.get("path") || url.searchParams.get("fact") || "";
+      const out = await memory.forgetMemory(userId, target);
+      events.publish(userId, "memory_updated", { action: "note_deleted", target });
+      sendJson(res, 200, out, clientType);
+      return true;
+    }
+
+    if (method === "POST" && sub === "memory/import") {
+      const body = await readJsonBody<{ user_id?: string; text?: string; source_name?: string }>(req);
+      const uid = body.user_id || userId;
+      await harness.ensureWorkspaceBootstrapped(uid);
+      const out = await memory.importMemory(uid, String(body.text ?? ""), body.source_name);
+      events.publish(uid, "memory_updated", { action: "imported", imported_facts: out.imported_facts });
+      sendJson(res, 200, out, clientType);
+      return true;
+    }
+
+    if (method === "POST" && sub === "memory/reset") {
+      const body = await readJsonBody<{ user_id?: string }>(req);
+      const uid = body.user_id || userId;
+      await harness.ensureWorkspaceBootstrapped(uid);
+      const out = await memory.resetMemory(uid);
+      outbox.clearUserFingerprints(uid);
+      await tracking.syncIndexToVm(uid).catch(() => {});
+      events.publish(uid, "memory_updated", { action: "reset" });
+      sendJson(res, 200, out, clientType);
+      return true;
+    }
+
+    if (method === "POST" && sub === "memory/reindex") {
+      const body = await readJsonBody<{ user_id?: string }>(req);
+      const uid = body.user_id || userId;
+      await harness.ensureWorkspaceBootstrapped(uid);
+      const idx = await memory.reindex(uid);
+      events.publish(uid, "memory_updated", { action: "reindexed", stats: idx.stats });
+      sendJson(res, 200, { ok: true, stats: idx.stats, broken_links: idx.broken_links }, clientType);
+      return true;
+    }
+
+    if (method === "POST" && sub === "memory/dream") {
+      const body = await readJsonBody<{ user_id?: string; trigger?: "manual" | "auto" | "scheduled"; force?: boolean }>(req);
+      const uid = body.user_id || userId;
+      const entry = await dreaming.runDream(uid, {
+        trigger: body.trigger ?? "manual",
+        force: body.force ?? true,
+        incognitoThreadIds: harness.getIncognitoThreadIds(uid),
+      });
+      sendJson(res, 200, entry, clientType);
+      return true;
+    }
+
+    if (method === "PATCH" && sub === "memory/dream/config") {
+      const body = await readJsonBody<{
+        auto_dream_enabled?: boolean;
+        min_pending_episodes?: number;
+        idle_suspend_ms?: number;
+      }>(req);
+      const cfg = dreaming.updateConfig(userId, body);
+      events.publish(userId, "memory_updated", { action: "dream_config_updated", config: cfg });
+      sendJson(res, 200, cfg, clientType);
+      return true;
+    }
+
+    if (method === "GET" && sub === "memory/dreams") {
+      const limit = Number(url.searchParams.get("limit") ?? 30) || 30;
+      const dreams = await dreaming.listDreamDiary(userId, limit);
+      sendJson(res, 200, { dreams, dream_in_progress: dreaming.isDreaming(userId) }, clientType);
+      return true;
+    }
+
+    const dreamRollbackMatch = /^memory\/dreams\/([^/]+)\/rollback$/.exec(sub);
+    if (method === "POST" && dreamRollbackMatch) {
+      const dreamId = decodeURIComponent(dreamRollbackMatch[1]);
+      await harness.ensureWorkspaceBootstrapped(userId);
+      const out = await dreaming.rollbackDream(userId, dreamId);
+      sendJson(res, 200, out, clientType);
+      return true;
+    }
+
+    // Tracking & Goals
+    if (method === "GET" && sub === "tracking") {
+      const grouped = tracking.listGrouped(userId);
+      sendJson(
+        res,
+        200,
+        {
+          tracking: grouped.tracking,
+          goals: grouped.goals,
+          completed: grouped.completed,
+          inbox_stats: inbox.getStats(userId),
+          outbox_stats: outbox.getStats(userId),
+        },
+        clientType,
+      );
+      return true;
+    }
+
+    if (method === "POST" && sub === "tracking") {
+      const body = await readJsonBody<{
+        user_id?: string;
+        kind?: TrackingKind;
+        title?: string;
+        description?: string;
+        criteria?: string;
+        category?: GoalCategory;
+        parent_id?: string;
+        check_type?: TrackerCheckType;
+        check_target?: string;
+        cadence_ms?: number;
+        notify_on?: NotifyPolicy;
+        linked_cron_ids?: string[];
+        linked_memory_paths?: string[];
+        linked_space_slugs?: string[];
+      }>(req);
+      const uid = body.user_id || userId;
+      const created = await tracking.create({
+        user_id: uid,
+        kind: body.kind === "goal" ? "goal" : "tracking",
+        title: String(body.title ?? "Untitled"),
+        description: body.description,
+        criteria: body.criteria,
+        category: body.category,
+        parent_id: body.parent_id,
+        check_type: body.check_type,
+        check_target: body.check_target,
+        cadence_ms: body.cadence_ms,
+        notify_on: body.notify_on,
+        linked_cron_ids: body.linked_cron_ids,
+        linked_memory_paths: body.linked_memory_paths,
+        linked_space_slugs: body.linked_space_slugs,
+      });
+      sendJson(res, 200, created, clientType);
+      return true;
+    }
+
+    const trackingCheckMatch = /^tracking\/([^/]+)\/check$/.exec(sub);
+    if (method === "POST" && trackingCheckMatch) {
+      const trackerId = decodeURIComponent(trackingCheckMatch[1]);
+      const body = await readJsonBody<{ user_id?: string; dedup_key?: string }>(req);
+      const uid = body.user_id || userId;
+      const out = await tracking.checkNow(uid, trackerId, {
+        dedup_key: body.dedup_key,
+        promptExecutor: async (p) => (await harness.runTurn(uid, p)).reply,
+      });
+      sendJson(res, 200, out, clientType);
+      return true;
+    }
+
+    const trackingIdMatch = /^tracking\/([^/]+)$/.exec(sub);
+    if (method === "PATCH" && trackingIdMatch) {
+      const id = decodeURIComponent(trackingIdMatch[1]);
+      const body = await readJsonBody<{
+        title?: string;
+        description?: string;
+        criteria?: string;
+        status?: TrackingStatus;
+        category?: GoalCategory;
+        momentum?: string;
+        check_type?: TrackerCheckType;
+        check_target?: string;
+        cadence_ms?: number;
+        notify_on?: NotifyPolicy;
+        linked_cron_ids?: string[];
+        linked_memory_paths?: string[];
+        linked_space_slugs?: string[];
+      }>(req);
+      const updated = await tracking.update(id, body);
+      if (!updated) {
+        sendJson(res, 404, { error: `Tracking item ${id} not found` }, clientType);
+        return true;
+      }
+      sendJson(res, 200, updated, clientType);
+      return true;
+    }
+    if (method === "DELETE" && trackingIdMatch) {
+      const id = decodeURIComponent(trackingIdMatch[1]);
+      const ok = await tracking.delete(id);
+      sendJson(res, 200, { ok }, clientType);
+      return true;
+    }
+
+    // Event Inbox & Quiet Outbox Inspection
+    if (method === "GET" && sub === "inbox") {
+      sendJson(
+        res,
+        200,
+        {
+          events: inbox.list(userId, 50),
+          stats: inbox.getStats(userId),
+        },
+        clientType,
+      );
+      return true;
+    }
+    if (method === "GET" && sub === "outbox") {
+      sendJson(
+        res,
+        200,
+        {
+          records: outbox.list(userId, 50),
+          stats: outbox.getStats(userId),
+        },
+        clientType,
+      );
       return true;
     }
 
@@ -829,7 +1226,7 @@ export async function startControlPlaneServer(opts: ControlPlaneOptions): Promis
 
       // Convenience unscoped multi-client routes (default user via ?user_id=... or "user_a")
       const unscopedUserSub =
-        /^\/api\/(events|search|threads(?:\/.*)?|files(?:\/.*)?|spaces|browser(?:\/.*)?|connectors(?:\/.*)?|chat\/abort)$/.exec(
+        /^\/api\/(events|search|threads(?:\/.*)?|files(?:\/.*)?|spaces|browser(?:\/.*)?|connectors(?:\/.*)?|chat\/abort|memory(?:\/.*)?|tracking(?:\/.*)?|inbox|outbox)$/.exec(
           pathname,
         );
       if (unscopedUserSub) {
@@ -914,16 +1311,20 @@ export async function startControlPlaneServer(opts: ControlPlaneOptions): Promis
       if (method === "POST" && (pathname === "/api/schedules" || pathname === "/api/cron")) {
         const body = await readJsonBody<{
           user_id?: string;
+          kind?: TimerKind;
           name?: string;
           prompt?: string;
+          tracker_id?: string;
           delay_ms?: number;
           interval_ms?: number;
           idle_suspend_ms?: number;
         }>(req);
         const rec = scheduler.create({
           user_id: String(body.user_id ?? defaultUserId),
+          kind: body.kind === "follow_up" ? "follow_up" : "schedule",
           name: String(body.name ?? "scheduled-job"),
           prompt: String(body.prompt ?? "Run scheduled background heartbeat"),
+          tracker_id: body.tracker_id,
           delay_ms: body.delay_ms,
           interval_ms: body.interval_ms,
           idle_suspend_ms: body.idle_suspend_ms,
@@ -993,6 +1394,11 @@ export async function startControlPlaneServer(opts: ControlPlaneOptions): Promis
     server,
     harness,
     scheduler,
+    memory,
+    dreaming,
+    inbox,
+    outbox,
+    tracking,
     events,
     sandboxd,
     sentinel,

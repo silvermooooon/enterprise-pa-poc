@@ -162,6 +162,158 @@ export const AGENT_TOOLS: ToolDef[] = [
       required: ["name", "prompt", "delay_ms"],
     },
   },
+  {
+    name: "schedule_follow_up",
+    description:
+      "Register a one-shot follow-up deadline or reminder timer that enqueues into the Event Inbox once fired and marks itself completed.",
+    parameters: {
+      type: "object",
+      properties: {
+        title: { type: "string", description: "Follow-up reminder title" },
+        delay_seconds: { type: "number", description: "Delay in seconds until reminder fires" },
+        prompt: { type: "string", description: "Instruction to execute when follow-up fires" },
+        tracker_id: { type: "string", description: "Optional associated tracker ID" },
+      },
+      required: ["title", "delay_seconds", "prompt"],
+    },
+  },
+  {
+    name: "memory_read",
+    description:
+      "Read a curated or deep memory file from /home/agent/SOUL.md, /home/agent/MEMORY.md, or /home/agent/memory/{notes,wiki,tracking}/...",
+    parameters: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "Path inside /home/agent/memory/ or SOUL.md / MEMORY.md" },
+      },
+      required: ["path"],
+    },
+  },
+  {
+    name: "memory_write",
+    description:
+      "Store durable knowledge (rules + how we know it's true + known traps; never live mutable external state or secrets). Blocked in incognito threads.",
+    parameters: {
+      type: "object",
+      properties: {
+        scope: { type: "string", enum: ["global", "thread"], description: "Memory scope" },
+        category: { type: "string", enum: ["rule", "fact", "entity", "preference", "procedure", "wiki"] },
+        path: { type: "string", description: "Optional explicit memory path under /home/agent/memory/" },
+        title: { type: "string", description: "Topic or note title" },
+        content: { type: "string", description: "Durable knowledge content" },
+        evidence: { type: "string", description: "How we know this is true (tool output, user confirmation, file path)" },
+        traps: { type: "string", description: "Optional known traps or caveats" },
+        salience: { type: "number", description: "Importance score between 0 and 1" },
+        replace: { type: "boolean", description: "Whether to replace existing file content" },
+      },
+      required: ["content"],
+    },
+  },
+  {
+    name: "memory_search",
+    description:
+      "Just-in-Time hybrid BM25 + salience + recency search across MEMORY.md, memory/notes/, memory/wiki/, memory/tracking/, and memory/episodes/.",
+    parameters: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Search query in English or Chinese" },
+        layers: { type: "array", items: { type: "string" }, description: "Optional layer filter" },
+        limit: { type: "number", description: "Max hits to return" },
+      },
+      required: ["query"],
+    },
+  },
+  {
+    name: "memory_tag_salience",
+    description: "Append a lightweight online salience tag into today's episodic trace for offline Dreaming consolidation.",
+    parameters: {
+      type: "object",
+      properties: {
+        tag: { type: "string", description: "Topic tag" },
+        summary: { type: "string", description: "Concise observation or decision" },
+        evidence: { type: "string", description: "Supporting evidence" },
+        importance: { type: "number", description: "Salience 0..1" },
+      },
+      required: ["tag", "summary"],
+    },
+  },
+  {
+    name: "memory_forget",
+    description: "Remove or supersede an outdated memory note or fact and reindex.",
+    parameters: {
+      type: "object",
+      properties: {
+        fact_or_path: { type: "string", description: "Path under memory/ or exact fact text to forget" },
+      },
+      required: ["fact_or_path"],
+    },
+  },
+  {
+    name: "tracker_create",
+    description: "Create a continuous Tracking monitor (quiet-by-default; notifies via Outbox only on material change).",
+    parameters: {
+      type: "object",
+      properties: {
+        title: { type: "string" },
+        criteria: { type: "string" },
+        check_type: { type: "string", enum: ["file", "command", "url", "prompt"] },
+        check_target: { type: "string" },
+        notify_on: { type: "string", enum: ["change_only", "always", "threshold"] },
+      },
+      required: ["title"],
+    },
+  },
+  {
+    name: "tracker_update",
+    description: "Update an existing tracker's status, criteria, or momentum.",
+    parameters: {
+      type: "object",
+      properties: {
+        id: { type: "string" },
+        status: { type: "string", enum: ["active", "needs_attention", "paused", "completed"] },
+        momentum: { type: "string" },
+        criteria: { type: "string" },
+      },
+      required: ["id"],
+    },
+  },
+  {
+    name: "tracker_check_now",
+    description: "Immediately evaluate a continuous Tracking monitor through the Event Inbox & Quiet Outbox.",
+    parameters: {
+      type: "object",
+      properties: {
+        id: { type: "string", description: "Tracker ID" },
+      },
+      required: ["id"],
+    },
+  },
+  {
+    name: "goal_create",
+    description: "Create a hierarchical user Goal.",
+    parameters: {
+      type: "object",
+      properties: {
+        title: { type: "string" },
+        description: { type: "string" },
+        category: { type: "string", enum: ["productivity", "career", "finance", "health", "interests", "custom"] },
+      },
+      required: ["title"],
+    },
+  },
+  {
+    name: "goal_add_subgoal",
+    description: "Add a nested sub-goal under an existing parent Goal.",
+    parameters: {
+      type: "object",
+      properties: {
+        parent_id: { type: "string" },
+        title: { type: "string" },
+        description: { type: "string" },
+      },
+      required: ["parent_id", "title"],
+    },
+  },
 ];
 
 /**
@@ -188,6 +340,115 @@ export class MockLLMProvider implements LLMProvider {
       name,
       arguments: args,
     });
+
+    // Pattern M1: Verbose tool output benchmark (for observation masking + /compact verification)
+    if (/VERBOSE_TOOL_STEP/i.test(lastUser)) {
+      if (step === 0) {
+        const tagMatch = /VERBOSE_TOOL_STEP[_:]?([A-Za-z0-9_-]+)/i.exec(lastUser);
+        const label = tagMatch ? tagMatch[1] : "1";
+        return {
+          provider: this.name,
+          model: this.model,
+          content: `Running verbose diagnostic step ${label}.`,
+          tool_calls: [
+            mkCall("shell_exec", {
+              cmd: `node -e "console.log('DIAG_${label}:' + 'X'.repeat(900) + ':END_${label}')"`,
+            }),
+          ],
+        };
+      }
+      return {
+        provider: this.name,
+        model: this.model,
+        content: `Completed diagnostic step cleanly. Key context noted: ${lastUser.slice(0, 140)}`,
+        tool_calls: [],
+      };
+    }
+
+    // Pattern M2: Recall key fact after Context Compaction (<compaction_summary>)
+    if (/RECALL_COMPACTED_FACT/i.test(lastUser)) {
+      const compMsg = messages.find((m) => m.role === "system" && m.content.includes("<compaction_summary>"));
+      const extracted = compMsg
+        ? compMsg.content
+            .split("\n")
+            .filter((l) => l.startsWith("- User:") || l.startsWith("- Tool(") || l.includes("CANARY") || l.includes("PROJECT_CODE"))
+            .slice(0, 5)
+            .join(" | ")
+        : "no compaction summary found";
+      return {
+        provider: this.name,
+        model: this.model,
+        content: `Verified from compacted working context: ${extracted}`,
+        tool_calls: [],
+      };
+    }
+
+    // Pattern M3: Explicit memory write (store durable rule + evidence + trap)
+    if (/MEMORY_STORE_RULE|记住以下规则|写入长期记忆/i.test(lastUser)) {
+      if (step === 0) {
+        const titleMatch = /title=([^\n;]+)/i.exec(lastUser);
+        const evidenceMatch = /evidence=([^\n;]+)/i.exec(lastUser);
+        const trapMatch = /trap=([^\n;]+)/i.exec(lastUser);
+        return {
+          provider: this.name,
+          model: this.model,
+          content: "Saving durable memory rule with evidence and known traps.",
+          tool_calls: [
+            mkCall("memory_write", {
+              scope: "global",
+              category: "rule",
+              title: titleMatch ? titleMatch[1].trim() : "deployment-policy",
+              content: lastUser.replace(/MEMORY_STORE_RULE[:\s]*/i, "").trim(),
+              evidence: evidenceMatch ? evidenceMatch[1].trim() : "Explicit user instruction verified in session",
+              traps: trapMatch ? trapMatch[1].trim() : "Never assume defaults without checking verified config",
+              salience: 0.9,
+            }),
+          ],
+        };
+      }
+      return {
+        provider: this.name,
+        model: this.model,
+        content: `已保存结构化长期记忆（含规则、依据与避坑提示）：${toolResults[0]?.content ?? "ok"}`,
+        tool_calls: [],
+      };
+    }
+
+    // Pattern M4: Explicit memory search (cross-session hybrid retrieval!)
+    if (/MEMORY_SEARCH_QUERY|检索记忆|搜索长期记忆/i.test(lastUser)) {
+      if (step === 0) {
+        const q = lastUser.replace(/MEMORY_SEARCH_QUERY[:\s]*|检索记忆[:：\s]*|搜索长期记忆[:：\s]*/i, "").trim();
+        return {
+          provider: this.name,
+          model: this.model,
+          content: `Searching multi-tier memory for "${q}".`,
+          tool_calls: [mkCall("memory_search", { query: q, limit: 5 })],
+        };
+      }
+      let summary = toolResults[0]?.content ?? "";
+      try {
+        const parsed = JSON.parse(summary) as { hits?: Array<{ title: string; path: string; snippet: string }> };
+        if (parsed.hits && parsed.hits.length > 0) {
+          summary = parsed.hits.map((h) => `- **${h.title}** (\`${h.path}\`): ${h.snippet}`).join("\n");
+        }
+      } catch {}
+      return {
+        provider: this.name,
+        model: this.model,
+        content: `### 跨会话记忆检索结果\n\n${summary}`,
+        tool_calls: [],
+      };
+    }
+
+    // Pattern M5: Incognito canary message (pure acknowledgement, zero workspace side effects)
+    if (/INCOGNITO_CANARY|无痕测试/i.test(lastUser)) {
+      return {
+        provider: this.name,
+        model: this.model,
+        content: "已收到无痕对话内容（仅在当前临时会话上下文内可见，不写入任何长期记忆或片段日志）。",
+        tool_calls: [],
+      };
+    }
 
     // Pattern 1: Data analysis + script + Markdown report + HTML Space preview (verify_05 turn 1 & UX Case 1)
     if (

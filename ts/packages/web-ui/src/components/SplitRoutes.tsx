@@ -6,9 +6,12 @@ import type {
   DirEntry,
   ScheduleRecord,
   SpaceRecord,
+  TrackingItem,
+  TrackingListResponse,
 } from "../apiClient";
 import {
   IconArrowLeft,
+  IconCheck,
   IconClock,
   IconClose,
   IconConnections,
@@ -19,9 +22,11 @@ import {
   IconList,
   IconMaximize,
   IconMinimize,
+  IconMore,
   IconPause,
   IconPlay,
   IconPlus,
+  IconRefresh,
   IconSearch,
   IconSpace,
   IconTrash,
@@ -30,37 +35,57 @@ import {
 import { MarkdownView } from "../MarkdownView";
 
 /* ==========================================================================
-   Mode D-1: Goals & 7x24 Scheduled Tasks Split Route
+   Mode D-1: Meta Muse v15.1 Goals, Continuous Tracking & 7x24 Timers Split Route
    ========================================================================== */
 interface GoalsRouteProps {
   schedules: ScheduleRecord[];
+  trackingData: TrackingListResponse | null;
   maximized: boolean;
   onToggleMaximize: () => void;
   onClose: () => void;
-  onCreateSchedule: (payload: { name: string; prompt: string; delay_ms: number; interval_ms?: number }) => Promise<void>;
+  onCreateSchedule: (payload: {
+    name: string;
+    prompt: string;
+    delay_ms: number;
+    interval_ms?: number;
+    kind?: "schedule" | "follow_up";
+  }) => Promise<void>;
   onTogglePause: (id: string, paused: boolean) => Promise<void>;
   onTriggerNow: (id: string) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
+  onCreateTracking: (payload: {
+    kind: "tracking" | "goal";
+    title: string;
+    description?: string;
+    criteria?: string;
+    category?: TrackingItem["category"];
+    parent_id?: string;
+    check_type?: TrackingItem["check_type"];
+    check_target?: string;
+    notify_on?: TrackingItem["notify_on"];
+  }) => Promise<void>;
+  onUpdateTracking: (
+    id: string,
+    patch: Partial<{ title: string; status: TrackingItem["status"]; criteria: string }>,
+  ) => Promise<void>;
+  onDeleteTracking: (id: string) => Promise<void>;
+  onCheckTrackerNow: (id: string) => Promise<void>;
+  onOpenFile: (path: string, name: string) => void;
   onDiscussInChat: (prompt: string) => void;
 }
 
-const DEFAULT_GOALS = [
-  {
-    id: "goal_sales",
-    title: "季度营收自动化分析与空间看板维护",
-    desc: "每周自动聚合销售数据、更新 Markdown 报告并发布交互式 Space 看板。",
-    prompt: "帮我检查并更新本季度的销售数据报告与空间看板进度",
-  },
-  {
-    id: "goal_security",
-    title: "企业零明文凭证与出网安全巡检",
-    desc: "定期核验 Sentinel 代理策略、连接器审计日志与未处理的审批请求。",
-    prompt: "帮我检查当前云电脑环境状态和工作区文件列表",
-  },
-];
+const CATEGORY_LABELS: Record<string, string> = {
+  productivity: "效率",
+  career: "业务",
+  finance: "财务",
+  health: "健康",
+  interests: "研究",
+  custom: "自定义",
+};
 
 export const GoalsRoute: React.FC<GoalsRouteProps> = ({
   schedules,
+  trackingData,
   maximized,
   onToggleMaximize,
   onClose,
@@ -68,27 +93,514 @@ export const GoalsRoute: React.FC<GoalsRouteProps> = ({
   onTogglePause,
   onTriggerNow,
   onDelete,
+  onCreateTracking,
+  onUpdateTracking,
+  onDeleteTracking,
+  onCheckTrackerNow,
+  onOpenFile,
   onDiscussInChat,
 }) => {
-  const [creating, setCreating] = useState(false);
+  const [creatingMode, setCreatingMode] = useState<"none" | "cron" | "tracking" | "goal">("none");
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [optionsOpen, setOptionsOpen] = useState(false);
+  const [prioritize, setPrioritize] = useState<"tracking" | "goals">("tracking");
+  const [showSubtitles, setShowSubtitles] = useState(true);
+  const [showCompleted, setShowCompleted] = useState(false);
+  const [checkingId, setCheckingId] = useState<string | null>(null);
+
+  // Cron creation state
   const [name, setName] = useState("每日安全巡检");
   const [prompt, setPrompt] = useState("执行定时后台心跳巡检并写入 cron_runs.log");
   const [delaySec, setDelaySec] = useState("2");
   const [intervalSec, setIntervalSec] = useState("0");
+  const [timerKind, setTimerKind] = useState<"schedule" | "follow_up">("schedule");
+
+  // Tracker / Goal creation state
+  const [itemTitle, setItemTitle] = useState("");
+  const [itemCriteria, setItemCriteria] = useState("");
+  const [itemCheckTarget, setItemCheckTarget] = useState("/home/agent/workspace/sales.json");
+  const [itemCheckType, setItemCheckType] = useState<"file" | "command" | "url" | "prompt">("file");
+  const [itemCategory, setItemCategory] = useState<TrackingItem["category"]>("productivity");
+  const [subgoalParentId, setSubgoalParentId] = useState<string | null>(null);
+  const [subgoalDraft, setSubgoalDraft] = useState("");
   const [busy, setBusy] = useState(false);
 
-  const handleCreate = async (e: React.FormEvent) => {
+  const trackers = trackingData?.tracking ?? [];
+  const goals = trackingData?.goals ?? [];
+  const completed = trackingData?.completed ?? [];
+  const allItems = [...trackers, ...goals, ...completed];
+  const selectedItem = selectedId ? allItems.find((i) => i.id === selectedId) ?? null : null;
+
+  const recurringSchedules = schedules.filter((s) => s.kind !== "follow_up");
+  const followUpTimers = schedules.filter((s) => s.kind === "follow_up");
+
+  const handleCreateCron = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!name.trim() || !prompt.trim()) return;
     setBusy(true);
     try {
       const delayMs = Math.max(500, Math.round(Number(delaySec || 2) * 1000));
-      const intervalMs = Number(intervalSec || 0) > 0 ? Math.round(Number(intervalSec) * 1000) : undefined;
-      await onCreateSchedule({ name: name.trim(), prompt: prompt.trim(), delay_ms: delayMs, interval_ms: intervalMs });
-      setCreating(false);
+      const intervalMs =
+        timerKind === "follow_up"
+          ? undefined
+          : Number(intervalSec || 0) > 0
+            ? Math.round(Number(intervalSec) * 1000)
+            : undefined;
+      await onCreateSchedule({
+        name: name.trim(),
+        prompt: prompt.trim(),
+        delay_ms: delayMs,
+        interval_ms: intervalMs,
+        kind: timerKind,
+      });
+      setCreatingMode("none");
     } finally {
       setBusy(false);
     }
+  };
+
+  const handleCreateItem = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!itemTitle.trim()) return;
+    setBusy(true);
+    try {
+      if (creatingMode === "tracking") {
+        await onCreateTracking({
+          kind: "tracking",
+          title: itemTitle.trim(),
+          criteria: itemCriteria.trim() || "持续监测目标变化（Quiet-by-Default）",
+          check_type: itemCheckType,
+          check_target: itemCheckTarget.trim(),
+          notify_on: "change_only",
+        });
+      } else {
+        await onCreateTracking({
+          kind: "goal",
+          title: itemTitle.trim(),
+          description: itemCriteria.trim(),
+          category: itemCategory,
+        });
+      }
+      setItemTitle("");
+      setItemCriteria("");
+      setCreatingMode("none");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCheck = async (id: string) => {
+    setCheckingId(id);
+    try {
+      await onCheckTrackerNow(id);
+    } finally {
+      setCheckingId(null);
+    }
+  };
+
+  // Inline Muse Tracker/Goal Detail View
+  if (selectedItem) {
+    return (
+      <section className="browser-session-panel" data-testid="tracker-detail-view">
+        <header className="split-panel-header">
+          <div className="split-header-title-wrap">
+            <button
+              type="button"
+              className="icon-btn-sm"
+              data-testid="tracker-detail-back"
+              onClick={() => setSelectedId(null)}
+            >
+              <IconArrowLeft size={16} />
+            </button>
+            <div style={{ minWidth: 0 }}>
+              <div className="split-header-title" style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <span className={`section-accent-dot ${selectedItem.kind === "tracking" ? "tracking" : "goal"}`} />
+                <span>{selectedItem.title}</span>
+              </div>
+              <div className="split-header-sub">
+                {selectedItem.kind === "tracking" ? "持续追踪 · Tracking" : "目标 · Goal"} · {selectedItem.id}
+              </div>
+            </div>
+          </div>
+          <div className="split-header-actions">
+            {selectedItem.kind === "tracking" && (
+              <button
+                type="button"
+                className="muse-btn sm primary"
+                data-testid="tracker-detail-check-now"
+                disabled={checkingId === selectedItem.id}
+                onClick={() => void handleCheck(selectedItem.id)}
+              >
+                <IconRefresh size={12} />
+                <span>{checkingId === selectedItem.id ? "检查中…" : "立即检查"}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="muse-btn sm subtle"
+              onClick={() =>
+                onDiscussInChat(
+                  `请帮我结合记忆分析并推进${selectedItem.kind === "tracking" ? "追踪项" : "目标"}「${selectedItem.title}」`,
+                )
+              }
+            >
+              在对话中讨论
+            </button>
+            <button type="button" className="icon-btn-sm" onClick={onToggleMaximize}>
+              {maximized ? <IconMinimize size={15} /> : <IconMaximize size={15} />}
+            </button>
+            <button type="button" className="icon-btn-sm" onClick={onClose}>
+              <IconClose size={15} />
+            </button>
+          </div>
+        </header>
+
+        <div className="split-panel-body">
+          <div className="muse-card">
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <strong style={{ fontSize: 14 }}>当前观测状态与标准</strong>
+              <span
+                className={`status-pill ${
+                  selectedItem.status === "needs_attention"
+                    ? "attention"
+                    : selectedItem.status === "completed"
+                      ? "neutral"
+                      : "success"
+                }`}
+              >
+                {selectedItem.status === "needs_attention"
+                  ? "有新变化"
+                  : selectedItem.status === "completed"
+                    ? "已完成"
+                    : selectedItem.last_disposition === "suppressed_no_change"
+                      ? "已静默 · 无变化"
+                      : "监控中"}
+              </span>
+            </div>
+            {selectedItem.criteria && (
+              <div style={{ fontSize: 13, color: "var(--text-secondary)" }}>{selectedItem.criteria}</div>
+            )}
+            {selectedItem.description && (
+              <div style={{ fontSize: 13, color: "var(--text-secondary)" }}>{selectedItem.description}</div>
+            )}
+            <div className="metric-chips-grid">
+              <div className="metric-chip">
+                <span className="metric-chip-k">动态趋势 · Momentum</span>
+                <span className="metric-chip-v" data-testid="tracker-detail-momentum">
+                  {selectedItem.momentum || "监控中"}
+                </span>
+              </div>
+              <div className="metric-chip">
+                <span className="metric-chip-k">最近观测值</span>
+                <span className="metric-chip-v" data-testid="tracker-detail-value">
+                  {selectedItem.last_value || "等待首次检查"}
+                </span>
+              </div>
+              <div className="metric-chip">
+                <span className="metric-chip-k">Outbox 策略</span>
+                <span className="metric-chip-v">
+                  {selectedItem.notify_on === "change_only" ? "静默优先 · 仅变化通知" : selectedItem.notify_on}
+                </span>
+              </div>
+              <div className="metric-chip">
+                <span className="metric-chip-k">检查源</span>
+                <span className="metric-chip-v">
+                  {selectedItem.check_type ? `${selectedItem.check_type}: ${selectedItem.check_target || "workspace"}` : "手动/对话推进"}
+                </span>
+              </div>
+            </div>
+            {selectedItem.diff_summary && (
+              <div style={{ fontSize: 12.5, padding: "8px 10px", borderRadius: 10, background: "var(--fill-secondary)" }}>
+                最近变更摘要：{selectedItem.diff_summary}
+              </div>
+            )}
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+              <button
+                type="button"
+                className="muse-btn sm subtle"
+                onClick={() =>
+                  void onUpdateTracking(selectedItem.id, {
+                    status: selectedItem.status === "completed" ? "active" : "completed",
+                  })
+                }
+              >
+                <IconCheck size={12} /> {selectedItem.status === "completed" ? "重新激活" : "标记完成"}
+              </button>
+              <button
+                type="button"
+                className="muse-btn sm danger-ghost"
+                onClick={async () => {
+                  await onDeleteTracking(selectedItem.id);
+                  setSelectedId(null);
+                }}
+              >
+                <IconTrash size={12} /> 删除
+              </button>
+            </div>
+          </div>
+
+          {/* Associated Memory / Cron / Space Chips */}
+          <div>
+            <div className="panel-section-head">
+              <span>关联资源 · Associated Memory & Spaces</span>
+            </div>
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+              <button
+                type="button"
+                className="muse-btn sm"
+                onClick={() =>
+                  onOpenFile(`/home/agent/memory/tracking/${selectedItem.id}.md`, `${selectedItem.id}.md`)
+                }
+              >
+                <IconFile size={12} /> memory/tracking/{selectedItem.id}.md
+              </button>
+              {(selectedItem.linked_memory_paths ?? []).map((mp) => (
+                <button
+                  key={mp}
+                  type="button"
+                  className="muse-btn sm subtle"
+                  onClick={() => onOpenFile(mp, mp.split("/").pop() || "MEMORY.md")}
+                >
+                  <IconFile size={12} /> {mp.split("/").pop()}
+                </button>
+              ))}
+              {(selectedItem.linked_space_slugs ?? []).map((sp) => (
+                <span key={sp} className="status-pill neutral">
+                  Space: {sp}
+                </span>
+              ))}
+            </div>
+          </div>
+
+          {/* Activity Timeline */}
+          <div>
+            <div className="panel-section-head">
+              <span>观测与变更时间线 · Activity Timeline ({selectedItem.timeline.length})</span>
+            </div>
+            <div className="tracker-timeline-list" data-testid="tracker-detail-timeline">
+              {selectedItem.timeline.map((ev) => (
+                <div className={`tracker-timeline-node ${ev.kind}`} key={ev.id}>
+                  <div style={{ fontWeight: 600, color: "var(--text-primary)" }}>{ev.summary}</div>
+                  <div style={{ fontSize: 11, color: "var(--text-tertiary)" }}>
+                    {new Date(ev.ts).toLocaleString()} {ev.disposition ? `· ${ev.disposition}` : ""}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      </section>
+    );
+  }
+
+  const renderTrackingSection = () => (
+    <div data-testid="goals-tracking-section">
+      <div className="panel-section-head">
+        <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+          <span className="section-accent-dot tracking" />
+          <span>追踪中 · Tracking ({trackers.length})</span>
+        </span>
+        <button
+          type="button"
+          className="panel-link-btn"
+          data-testid="goals-new-tracking-btn"
+          onClick={() => setCreatingMode((m) => (m === "tracking" ? "none" : "tracking"))}
+        >
+          + 新建追踪
+        </button>
+      </div>
+      {trackers.length === 0 ? (
+        <div className="muse-card" style={{ fontSize: 13, color: "var(--text-secondary)" }}>
+          暂无持续追踪项。创建后将通过 Event Inbox 串行巡检，仅在检测到实质变化时经由 Outbox 通知你。
+        </div>
+      ) : (
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          {trackers.map((t) => {
+            const badge =
+              t.status === "needs_attention"
+                ? { cls: "attention", text: "有新变化" }
+                : t.last_disposition === "suppressed_no_change"
+                  ? { cls: "neutral", text: "已静默" }
+                  : { cls: "success", text: "监控中" };
+            return (
+              <div
+                className="tracker-row-card"
+                key={t.id}
+                data-testid={`tracker-row-${t.id}`}
+                onClick={() => setSelectedId(t.id)}
+              >
+                <div className="tracker-row-top">
+                  <div style={{ display: "flex", alignItems: "center", gap: 9, minWidth: 0 }}>
+                    <button
+                      type="button"
+                      className="tracker-check-circle"
+                      title="标记为已完成"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void onUpdateTracking(t.id, { status: "completed" });
+                      }}
+                    />
+                    <strong style={{ fontSize: 14, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {t.title}
+                    </strong>
+                  </div>
+                  <span className={`status-pill ${badge.cls}`}>{badge.text}</span>
+                </div>
+                {showSubtitles && (
+                  <div style={{ fontSize: 12.5, color: "var(--text-secondary)", paddingLeft: 27 }}>
+                    {t.momentum || t.criteria || "Quiet-by-Default 持续监控"}
+                  </div>
+                )}
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", paddingLeft: 27, gap: 6 }}>
+                  <span style={{ fontSize: 11, color: "var(--text-tertiary)" }}>
+                    {t.last_checked_at ? `最近检查：${new Date(t.last_checked_at).toLocaleTimeString()}` : "等待首次检查"}
+                  </span>
+                  <div style={{ display: "inline-flex", gap: 5 }} onClick={(e) => e.stopPropagation()}>
+                    <button
+                      type="button"
+                      className="muse-btn sm primary"
+                      data-testid={`tracker-check-${t.id}`}
+                      disabled={checkingId === t.id}
+                      onClick={() => void handleCheck(t.id)}
+                    >
+                      {checkingId === t.id ? "检查中…" : "立即检查"}
+                    </button>
+                    <button
+                      type="button"
+                      className="muse-btn sm subtle"
+                      onClick={() => onDiscussInChat(`请查看追踪项「${t.title}」的最新状态并给出建议`)}
+                    >
+                      讨论
+                    </button>
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+
+  const renderGoalsSection = () => {
+    const topGoals = goals.filter((g) => !g.parent_id);
+    const childrenByParent = new Map<string, TrackingItem[]>();
+    for (const g of goals) {
+      if (g.parent_id) {
+        const list = childrenByParent.get(g.parent_id) ?? [];
+        list.push(g);
+        childrenByParent.set(g.parent_id, list);
+      }
+    }
+    return (
+      <div data-testid="goals-user-section">
+        <div className="panel-section-head">
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+            <span className="section-accent-dot goal" />
+            <span>目标 · Goals ({topGoals.length})</span>
+          </span>
+          <button
+            type="button"
+            className="panel-link-btn"
+            data-testid="goals-new-goal-btn"
+            onClick={() => setCreatingMode((m) => (m === "goal" ? "none" : "goal"))}
+          >
+            + 新建目标
+          </button>
+        </div>
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          {topGoals.map((g) => {
+            const subs = childrenByParent.get(g.id) ?? [];
+            return (
+              <div
+                className="tracker-row-card"
+                key={g.id}
+                data-testid={`goal-row-${g.id}`}
+                onClick={() => setSelectedId(g.id)}
+              >
+                <div className="tracker-row-top">
+                  <div style={{ display: "flex", alignItems: "center", gap: 9, minWidth: 0 }}>
+                    <button
+                      type="button"
+                      className="tracker-check-circle"
+                      title="标记目标完成"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void onUpdateTracking(g.id, { status: "completed" });
+                      }}
+                    />
+                    <strong style={{ fontSize: 14 }}>{g.title}</strong>
+                  </div>
+                  <span className="status-pill neutral">
+                    {CATEGORY_LABELS[g.category ?? "productivity"] ?? g.category}
+                  </span>
+                </div>
+                {showSubtitles && g.description && (
+                  <div style={{ fontSize: 12.5, color: "var(--text-secondary)", paddingLeft: 27 }}>{g.description}</div>
+                )}
+                {subs.length > 0 && (
+                  <div style={{ paddingLeft: 27, display: "flex", flexDirection: "column", gap: 4 }}>
+                    {subs.map((sg) => (
+                      <div key={sg.id} style={{ fontSize: 12, color: "var(--text-secondary)", display: "flex", alignItems: "center", gap: 6 }}>
+                        <span>↳</span>
+                        <span>{sg.title}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }} onClick={(e) => e.stopPropagation()}>
+                  <button
+                    type="button"
+                    className="muse-btn sm subtle"
+                    onClick={() => setSubgoalParentId((cur) => (cur === g.id ? null : g.id))}
+                  >
+                    + 子目标
+                  </button>
+                  <button
+                    type="button"
+                    className="muse-btn sm"
+                    onClick={() => onDiscussInChat(`请帮我推进目标「${g.title}」：${g.description || ""}`)}
+                  >
+                    在对话中讨论
+                  </button>
+                </div>
+                {subgoalParentId === g.id && (
+                  <div
+                    style={{ display: "flex", gap: 6, paddingLeft: 27, marginTop: 4 }}
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <input
+                      className="muse-input"
+                      style={{ height: 30 }}
+                      placeholder="输入子目标名称…"
+                      value={subgoalDraft}
+                      onChange={(e) => setSubgoalDraft(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="muse-btn sm primary"
+                      onClick={async () => {
+                        if (!subgoalDraft.trim()) return;
+                        await onCreateTracking({
+                          kind: "goal",
+                          parent_id: g.id,
+                          title: subgoalDraft.trim(),
+                          category: g.category,
+                        });
+                        setSubgoalDraft("");
+                        setSubgoalParentId(null);
+                      }}
+                    >
+                      添加
+                    </button>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    );
   };
 
   return (
@@ -97,20 +609,67 @@ export const GoalsRoute: React.FC<GoalsRouteProps> = ({
         <div className="split-header-title-wrap">
           <IconGoals size={20} />
           <div>
-            <div className="split-header-title">目标与定时任务</div>
-            <div className="split-header-sub">宿主机 7×24 外部调度器 · 云电脑挂起零内存时自动唤醒执行</div>
+            <div className="split-header-title">目标与追踪</div>
+            <div className="split-header-sub">
+              持续追踪 · 层级目标 · Event Inbox 串行调度 & Quiet Outbox
+            </div>
           </div>
         </div>
-        <div className="split-header-actions">
+        <div className="split-header-actions" style={{ position: "relative" }}>
           <button
             type="button"
             className="muse-btn sm primary"
             data-testid="goals-new-cron-btn"
-            onClick={() => setCreating((v) => !v)}
+            onClick={() => setCreatingMode((m) => (m === "cron" ? "none" : "cron"))}
           >
             <IconPlus size={13} />
-            <span>新建定时任务</span>
+            <span>新建定时</span>
           </button>
+          <button
+            type="button"
+            className="icon-btn-sm"
+            data-testid="goals-options-menu-btn"
+            onClick={() => setOptionsOpen((v) => !v)}
+            title="视图选项"
+          >
+            <IconMore size={15} />
+          </button>
+          {optionsOpen && (
+            <div className="side-chats-options-menu" style={{ top: 38, right: 64, width: 210 }}>
+              <button
+                type="button"
+                className="popover-item"
+                onClick={() => {
+                  setPrioritize((p) => (p === "tracking" ? "goals" : "tracking"));
+                  setOptionsOpen(false);
+                }}
+              >
+                <span>优先显示：{prioritize === "tracking" ? "追踪中" : "目标"}</span>
+              </button>
+              <button
+                type="button"
+                className="popover-item"
+                onClick={() => {
+                  setShowSubtitles((v) => !v);
+                  setOptionsOpen(false);
+                }}
+              >
+                <span>显示副标题</span>
+                {showSubtitles && <IconCheck size={13} />}
+              </button>
+              <button
+                type="button"
+                className="popover-item"
+                onClick={() => {
+                  setShowCompleted((v) => !v);
+                  setOptionsOpen(false);
+                }}
+              >
+                <span>查看已完成 ({completed.length})</span>
+                {showCompleted && <IconCheck size={13} />}
+              </button>
+            </div>
+          )}
           <button
             type="button"
             className="icon-btn-sm"
@@ -127,9 +686,20 @@ export const GoalsRoute: React.FC<GoalsRouteProps> = ({
       </header>
 
       <div className="split-panel-body">
-        {creating && (
-          <form className="muse-card" data-testid="goals-create-cron-form" onSubmit={(e) => void handleCreate(e)}>
-            <div style={{ fontSize: 14, fontWeight: 600 }}>创建 7×24 定时自动化任务</div>
+        {creatingMode === "cron" && (
+          <form className="muse-card" data-testid="goals-create-cron-form" onSubmit={(e) => void handleCreateCron(e)}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+              <strong style={{ fontSize: 14 }}>创建 7×24 定时任务 / 跟进提醒</strong>
+              <select
+                className="muse-input"
+                style={{ width: 150, height: 30 }}
+                value={timerKind}
+                onChange={(e) => setTimerKind(e.target.value as "schedule" | "follow_up")}
+              >
+                <option value="schedule">周期任务 (schedule)</option>
+                <option value="follow_up">跟进提醒 (follow_up)</option>
+              </select>
+            </div>
             <input
               className="muse-input"
               placeholder="任务名称（如：每日财报巡检）"
@@ -162,6 +732,7 @@ export const GoalsRoute: React.FC<GoalsRouteProps> = ({
                 <input
                   type="number"
                   min={0}
+                  disabled={timerKind === "follow_up"}
                   className="muse-input"
                   style={{ marginTop: 4 }}
                   value={intervalSec}
@@ -170,7 +741,7 @@ export const GoalsRoute: React.FC<GoalsRouteProps> = ({
               </label>
             </div>
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-              <button type="button" className="muse-btn sm subtle" onClick={() => setCreating(false)}>
+              <button type="button" className="muse-btn sm subtle" onClick={() => setCreatingMode("none")}>
                 取消
               </button>
               <button
@@ -185,25 +756,139 @@ export const GoalsRoute: React.FC<GoalsRouteProps> = ({
           </form>
         )}
 
-        {/* Section 1: 7x24 Scheduled Tasks */}
+        {(creatingMode === "tracking" || creatingMode === "goal") && (
+          <form className="muse-card" data-testid="goals-create-item-form" onSubmit={(e) => void handleCreateItem(e)}>
+            <strong style={{ fontSize: 14 }}>
+              {creatingMode === "tracking" ? "新建持续追踪项 (Tracking)" : "新建长期目标 (Goal)"}
+            </strong>
+            <input
+              className="muse-input"
+              placeholder={creatingMode === "tracking" ? "追踪标题（如：生产部署配置漂移监测）" : "目标名称"}
+              value={itemTitle}
+              onChange={(e) => setItemTitle(e.target.value)}
+              data-testid="tracking-title-input"
+            />
+            <input
+              className="muse-input"
+              placeholder={creatingMode === "tracking" ? "评估标准 / 变化判定条件" : "目标描述与交付里程碑"}
+              value={itemCriteria}
+              onChange={(e) => setItemCriteria(e.target.value)}
+            />
+            {creatingMode === "tracking" ? (
+              <div style={{ display: "grid", gridTemplateColumns: "120px 1fr", gap: 8 }}>
+                <select
+                  className="muse-input"
+                  value={itemCheckType}
+                  onChange={(e) => setItemCheckType(e.target.value as "file" | "command" | "url" | "prompt")}
+                >
+                  <option value="file">文件监测</option>
+                  <option value="command">命令观测</option>
+                  <option value="url">URL 状态</option>
+                  <option value="prompt">Agent 检查</option>
+                </select>
+                <input
+                  className="muse-input"
+                  placeholder="/home/agent/workspace/status.txt 或 shell 命令"
+                  value={itemCheckTarget}
+                  onChange={(e) => setItemCheckTarget(e.target.value)}
+                  data-testid="tracking-target-input"
+                />
+              </div>
+            ) : (
+              <select
+                className="muse-input"
+                value={itemCategory}
+                onChange={(e) => setItemCategory(e.target.value as TrackingItem["category"])}
+              >
+                <option value="productivity">效率 · Productivity</option>
+                <option value="career">业务 · Career</option>
+                <option value="finance">财务 · Finance</option>
+                <option value="health">健康 · Health</option>
+                <option value="interests">研究 · Interests</option>
+              </select>
+            )}
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button type="button" className="muse-btn sm subtle" onClick={() => setCreatingMode("none")}>
+                取消
+              </button>
+              <button type="submit" className="muse-btn sm primary" disabled={busy} data-testid="tracking-submit-btn">
+                {busy ? "保存中…" : "确认创建"}
+              </button>
+            </div>
+          </form>
+        )}
+
+        {/* Section 1 & 2 ordered by Muse `优先显示` option */}
+        {prioritize === "tracking" ? (
+          <>
+            {renderTrackingSection()}
+            {renderGoalsSection()}
+          </>
+        ) : (
+          <>
+            {renderGoalsSection()}
+            {renderTrackingSection()}
+          </>
+        )}
+
+        {/* Completed Archive */}
+        {showCompleted && completed.length > 0 && (
+          <div>
+            <div className="panel-section-head">
+              <span>已完成归档 · Completed ({completed.length})</span>
+            </div>
+            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              {completed.map((c) => (
+                <div className="tracker-row-card" key={c.id} onClick={() => setSelectedId(c.id)}>
+                  <div className="tracker-row-top">
+                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                      <span className="tracker-check-circle done">
+                        <IconCheck size={11} />
+                      </span>
+                      <span style={{ textDecoration: "line-through", color: "var(--text-secondary)", fontSize: 13 }}>
+                        {c.title}
+                      </span>
+                    </div>
+                    <span className="status-pill neutral">已完成</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Section 3: 7x24 Timers (Recurring schedule + One-shot follow_up) & Inbox/Outbox Telemetry */}
         <div>
           <div className="panel-section-head">
-            <span>7×24 定时自动化 · Scheduled tasks ({schedules.length})</span>
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+              <span className="section-accent-dot timer" />
+              <span>7×24 定时任务与跟进 · Timers ({schedules.length})</span>
+            </span>
+            {trackingData && (
+              <span className="status-pill neutral" data-testid="inbox-outbox-telemetry">
+                Inbox {trackingData.inbox_stats.done} 完成 · Outbox {trackingData.outbox_stats.dispatched} 通知 /{" "}
+                {trackingData.outbox_stats.suppressed_no_change} 静默
+              </span>
+            )}
           </div>
           {schedules.length === 0 ? (
             <div className="muse-card" style={{ fontSize: 13, color: "var(--text-secondary)" }}>
-              尚未配置定时任务。点击右上角「+ 新建定时任务」即可注册独立于微虚拟机之外的 7×24 定时触发器。
+              尚未配置定时任务。点击右上角「+ 新建定时」即可注册独立于微虚拟机之外的 7×24 周期任务或一次性跟进提醒。
             </div>
           ) : (
             <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-              {schedules.map((sc) => {
+              {[...recurringSchedules, ...followUpTimers].map((sc) => {
                 const lastRun = sc.runs[sc.runs.length - 1];
+                const isFollowUp = sc.kind === "follow_up";
                 return (
                   <div className="muse-card" key={sc.id} data-testid={`goals-schedule-card-${sc.id}`}>
                     <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                       <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                         <IconClock size={16} />
                         <strong style={{ fontSize: 14 }}>{sc.name}</strong>
+                        <span className="status-pill neutral">
+                          {isFollowUp ? "跟进提醒 · follow_up" : "周期任务 · schedule"}
+                        </span>
                       </div>
                       <span className={`status-pill ${sc.enabled ? "working" : "neutral"}`}>
                         {sc.enabled ? "已启用" : "已暂停"}
@@ -249,32 +934,6 @@ export const GoalsRoute: React.FC<GoalsRouteProps> = ({
               })}
             </div>
           )}
-        </div>
-
-        {/* Section 2: Active Goals */}
-        <div>
-          <div className="panel-section-head">
-            <span>活跃目标 · Active goals</span>
-          </div>
-          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-            {DEFAULT_GOALS.map((g) => (
-              <div className="muse-card" key={g.id}>
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
-                  <div>
-                    <div style={{ fontSize: 14, fontWeight: 600 }}>{g.title}</div>
-                    <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 2 }}>{g.desc}</div>
-                  </div>
-                  <button
-                    type="button"
-                    className="muse-btn sm"
-                    onClick={() => onDiscussInChat(g.prompt)}
-                  >
-                    在对话中讨论
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
         </div>
       </div>
     </section>

@@ -8,6 +8,8 @@ import {
   type BrowserTaskInfo,
   type ConnectorBinding,
   type DirEntry,
+  type DreamDiaryEntry,
+  type MemoryOverviewResponse,
   type PoolStats,
   type RuntimeSettings,
   type SandboxInfo,
@@ -15,6 +17,7 @@ import {
   type SpaceRecord,
   type StructuredTurn,
   type ThreadSummary,
+  type TrackingListResponse,
   type TurnArtifact,
   type TurnStep,
   type UnifiedSearchResult,
@@ -135,6 +138,10 @@ export const App: React.FC = () => {
   const [workspaceFiles, setWorkspaceFiles] = useState<DirEntry[]>([]);
   const [connectors, setConnectors] = useState<ConnectorBinding[]>([]);
   const [auditEvents, setAuditEvents] = useState<AuditEventRecord[]>([]);
+  const [memoryOverview, setMemoryOverview] = useState<MemoryOverviewResponse | null>(null);
+  const [dreams, setDreams] = useState<DreamDiaryEntry[]>([]);
+  const [dreamBusy, setDreamBusy] = useState(false);
+  const [trackingData, setTrackingData] = useState<TrackingListResponse | null>(null);
 
   // File Side Panel Content
   const [openFileContent, setOpenFileContent] = useState("");
@@ -217,6 +224,24 @@ export const App: React.FC = () => {
     } catch {}
   }, [userId]);
 
+  const refreshMemoryAndDreams = useCallback(async () => {
+    try {
+      const [memOv, dreamRes] = await Promise.all([
+        apiClient.getMemoryOverview(userId, activeThreadId).catch(() => null),
+        apiClient.listDreams(userId).catch(() => ({ dreams: [], dream_in_progress: false })),
+      ]);
+      if (memOv) setMemoryOverview(memOv);
+      setDreams(dreamRes.dreams ?? []);
+    } catch {}
+  }, [userId, activeThreadId]);
+
+  const refreshTracking = useCallback(async () => {
+    try {
+      const res = await apiClient.listTracking(userId);
+      setTrackingData(res);
+    } catch {}
+  }, [userId]);
+
   // Initial Load & Real-Time SSE Subscription
   useEffect(() => {
     void refreshOverview();
@@ -224,6 +249,8 @@ export const App: React.FC = () => {
     void refreshMessages(activeThreadId);
     void refreshFilesAndSpaces();
     void refreshConnectors();
+    void refreshTracking();
+    void refreshMemoryAndDreams();
 
     const unsub = apiClient.subscribeUserEvents(userId, (eventType) => {
       if (eventType === "vm_state" || eventType === "approval_update" || eventType === "schedule_run") {
@@ -236,14 +263,22 @@ export const App: React.FC = () => {
         void refreshBrowserState();
         void refreshOverview();
       }
-      if (eventType === "thread_updated") {
+      if (eventType === "thread_updated" || eventType === "context_compacted") {
         void refreshThreads();
+        void refreshMessages(activeThreadId);
       }
       if (eventType === "file_updated" || eventType === "space_updated") {
         void refreshFilesAndSpaces();
       }
       if (eventType === "settings_updated") {
         void refreshOverview();
+      }
+      if (eventType === "memory_updated" || eventType === "dream_started" || eventType === "dream_completed") {
+        void refreshMemoryAndDreams();
+      }
+      if (eventType === "tracking_updated" || eventType === "outbox_dispatched") {
+        void refreshTracking();
+        void refreshMessages(activeThreadId);
       }
     });
 
@@ -264,6 +299,8 @@ export const App: React.FC = () => {
     refreshFilesAndSpaces,
     refreshConnectors,
     refreshBrowserState,
+    refreshMemoryAndDreams,
+    refreshTracking,
   ]);
 
   // Quick Search Live Query
@@ -403,12 +440,44 @@ export const App: React.FC = () => {
     void refreshThreads();
   };
 
-  const handleCreateThread = async () => {
-    const created = await apiClient.createThread(userId);
+  const handleCreateThread = async (incognito = false) => {
+    const created = await apiClient.createThread(userId, undefined, incognito);
     await refreshThreads();
     setActiveThreadId(created.id);
     setTurns([]);
-    showToast(`已新建子对话：${created.title}`);
+    showToast(incognito ? `已新建无痕对话（不写入记忆）：${created.title}` : `已新建子对话：${created.title}`);
+  };
+
+  const handleCompactActiveThread = async () => {
+    const res = await apiClient.compactThread(userId, activeThreadId, "compact");
+    await Promise.all([refreshMessages(activeThreadId), refreshThreads(), refreshMemoryAndDreams()]);
+    showToast(`已压缩上下文：${res.tokens_before} → ${res.tokens_after} tokens`);
+  };
+
+  const handleTriggerDream = async () => {
+    setDreamBusy(true);
+    try {
+      const entry = await apiClient.triggerDream(userId, true);
+      await Promise.all([refreshMemoryAndDreams(), refreshOverview()]);
+      showToast(`Dreaming 完成：${entry.summary}`);
+    } catch (err) {
+      showToast(`Dreaming 失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setDreamBusy(false);
+    }
+  };
+
+  const handleRollbackDream = async (dreamId: string) => {
+    setDreamBusy(true);
+    try {
+      await apiClient.rollbackDream(userId, dreamId);
+      await refreshMemoryAndDreams();
+      showToast(`已回滚整理 ${dreamId} 并重建索引`);
+    } catch (err) {
+      showToast(`回滚失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setDreamBusy(false);
+    }
   };
 
   const handleRenameThread = async (tid: string, title: string) => {
@@ -567,7 +636,13 @@ export const App: React.FC = () => {
       setStreamingTurn(null);
     } finally {
       abortControllerRef.current = null;
-      await Promise.all([refreshThreads(), refreshOverview(), refreshFilesAndSpaces(), refreshBrowserState()]);
+      await Promise.all([
+        refreshThreads(),
+        refreshOverview(),
+        refreshFilesAndSpaces(),
+        refreshBrowserState(),
+        refreshMemoryAndDreams(),
+      ]);
     }
   };
 
@@ -580,6 +655,20 @@ export const App: React.FC = () => {
 
   const handleExecuteSlashCommand = (cmd: string) => {
     switch (cmd) {
+      case "/compact":
+        void handleCompactActiveThread();
+        break;
+      case "/dream":
+        void handleTriggerDream();
+        break;
+      case "/memory":
+        void refreshMemoryAndDreams();
+        openPanel({ kind: "status", tab: "identity" }, 380);
+        break;
+      case "/track":
+        void refreshTracking();
+        openPanel({ kind: "goals" }, Math.round(window.innerWidth * 0.48));
+        break;
       case "/browser":
         void handleOpenBrowserPanel();
         break;
@@ -587,6 +676,7 @@ export const App: React.FC = () => {
         openPanel({ kind: "status", tab: "computer" }, 380);
         break;
       case "/cron":
+        void refreshTracking();
         openPanel({ kind: "goals" }, Math.round(window.innerWidth * 0.48));
         break;
       case "/space":
@@ -600,7 +690,7 @@ export const App: React.FC = () => {
         openPanel({ kind: "connections" }, Math.round(window.innerWidth * 0.48));
         break;
       case "/clear":
-        void handleCreateThread();
+        void handleCreateThread(false);
         break;
       default:
         break;
@@ -718,6 +808,8 @@ export const App: React.FC = () => {
             void refreshFilesAndSpaces();
           } else if (route === "connections") {
             void refreshConnectors();
+          } else if (route === "goals") {
+            void refreshTracking();
           }
           openPanel({ kind: route }, Math.round(window.innerWidth * 0.48));
         }}
@@ -824,7 +916,10 @@ export const App: React.FC = () => {
           {rightPanel.kind === "status" && (
             <StatusPanel
               activeTab={rightPanel.tab}
-              onTabChange={(tab) => setRightPanel({ kind: "status", tab })}
+              onTabChange={(tab) => {
+                setRightPanel({ kind: "status", tab });
+                if (tab === "identity") void refreshMemoryAndDreams();
+              }}
               onClose={() => setRightPanel({ kind: "closed" })}
               vmInfo={vmInfo}
               poolStats={poolStats}
@@ -835,6 +930,9 @@ export const App: React.FC = () => {
               pendingApprovals={pendingApprovals}
               approvalHistory={approvalHistory}
               activityFeed={activityFeed}
+              memoryOverview={memoryOverview}
+              dreams={dreams}
+              dreamBusy={dreamBusy}
               onVmAction={handleVmAction}
               onOpenBrowserPanel={() => void handleOpenBrowserPanel()}
               onStartNewBrowser={async () => {
@@ -848,7 +946,13 @@ export const App: React.FC = () => {
                   setBrowserBusy(false);
                 }
               }}
-              onOpenAllGoals={() => openPanel({ kind: "goals" }, Math.round(window.innerWidth * 0.48))}
+              onOpenAllGoals={() => {
+                void refreshTracking();
+                openPanel({ kind: "goals" }, Math.round(window.innerWidth * 0.48));
+              }}
+              onOpenFile={(fp, fn) => void handleOpenFilePanel(fp, fn)}
+              onTriggerDream={handleTriggerDream}
+              onRollbackDream={handleRollbackDream}
               onToggleSchedulePause={async (id, currentlyEnabled) => {
                 await apiClient.updateSchedule(id, { paused: currentlyEnabled });
                 await refreshOverview();
@@ -908,6 +1012,9 @@ export const App: React.FC = () => {
                 await apiClient.saveFile(userId, fp, nextContent);
                 setOpenFileContent(nextContent);
                 void refreshFilesAndSpaces();
+                if (fp === "/home/agent/SOUL.md" || fp === "/home/agent/MEMORY.md" || fp.startsWith("/home/agent/memory/")) {
+                  void refreshMemoryAndDreams();
+                }
               }}
               onDelete={async (fp) => {
                 await apiClient.deleteFile(userId, fp);
@@ -927,6 +1034,7 @@ export const App: React.FC = () => {
           {rightPanel.kind === "goals" && (
             <GoalsRoute
               schedules={schedules}
+              trackingData={trackingData}
               maximized={rightPanelMaximized}
               onToggleMaximize={() => setRightPanelMaximized((v) => !v)}
               onClose={() => {
@@ -936,7 +1044,7 @@ export const App: React.FC = () => {
               onCreateSchedule={async (payload) => {
                 await apiClient.createSchedule({ user_id: userId, idle_suspend_ms: 1500, ...payload });
                 await refreshOverview();
-                showToast(`已创建定时任务：${payload.name}`);
+                showToast(`已创建${payload.kind === "follow_up" ? "跟进提醒" : "定时任务"}：${payload.name}`);
               }}
               onTogglePause={async (id, currentlyEnabled) => {
                 await apiClient.updateSchedule(id, { paused: currentlyEnabled });
@@ -952,6 +1060,31 @@ export const App: React.FC = () => {
                 await refreshOverview();
                 showToast("已删除定时任务");
               }}
+              onCreateTracking={async (payload) => {
+                await apiClient.createTracking(userId, payload);
+                await refreshTracking();
+                showToast(payload.kind === "tracking" ? `已创建追踪项：${payload.title}` : `已创建目标：${payload.title}`);
+              }}
+              onUpdateTracking={async (id, patch) => {
+                await apiClient.updateTracking(userId, id, patch);
+                await refreshTracking();
+              }}
+              onDeleteTracking={async (id) => {
+                await apiClient.deleteTracking(userId, id);
+                await refreshTracking();
+                showToast("已删除追踪/目标");
+              }}
+              onCheckTrackerNow={async (id) => {
+                const res = await apiClient.checkTrackerNow(userId, id);
+                await Promise.all([refreshTracking(), refreshMessages(activeThreadId)]);
+                const disp = res.result?.outbox.disposition;
+                showToast(
+                  disp === "dispatched"
+                    ? `监测到变化并已通过 Outbox 通知：${res.result?.diff_summary}`
+                    : `检查完成：${res.result?.diff_summary || "无变化（已静默）"}`,
+                );
+              }}
+              onOpenFile={(fp, fn) => void handleOpenFilePanel(fp, fn)}
               onDiscussInChat={(prompt) => {
                 setRightPanelMaximized(false);
                 setDraft(prompt);
@@ -1070,6 +1203,9 @@ export const App: React.FC = () => {
         settings={settings}
         vmInfo={vmInfo}
         poolStats={poolStats}
+        memoryOverview={memoryOverview}
+        dreams={dreams}
+        dreamBusy={dreamBusy}
         onThemeChange={setThemePref}
         onSaveSettings={async (patch) => {
           const updated = await apiClient.updateSettings(patch);
@@ -1081,6 +1217,24 @@ export const App: React.FC = () => {
           void refreshConnectors();
           openPanel({ kind: "connections" }, Math.round(window.innerWidth * 0.48));
         }}
+        onImportMemory={async (text) => {
+          const res = await apiClient.importMemory(userId, text);
+          await refreshMemoryAndDreams();
+          showToast(`已导入 ${res.imported_facts} 条长期记忆并重建索引`);
+        }}
+        onResetMemory={async () => {
+          await apiClient.resetMemory(userId);
+          await refreshMemoryAndDreams();
+          showToast("已安全清空记忆并重建索引（SOUL.md 与工作区完整保留）");
+        }}
+        onTriggerDream={handleTriggerDream}
+        onRollbackDream={handleRollbackDream}
+        onUpdateDreamConfig={async (patch) => {
+          await apiClient.updateDreamConfig(userId, patch);
+          await refreshMemoryAndDreams();
+          showToast("已更新 Dreaming 策略");
+        }}
+        onToast={showToast}
         onClose={() => setSettingsOpen(false)}
       />
 

@@ -1,13 +1,18 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import type { EventInbox } from "./inbox.ts";
 import type { SandboxdClient } from "./index.ts";
+
+export type TimerKind = "schedule" | "follow_up";
 
 export interface ScheduleRecord {
   id: string;
   user_id: string;
+  kind: TimerKind;
   name: string;
   prompt: string;
+  tracker_id?: string;
   delay_ms?: number;
   interval_ms?: number;
   next_run_at: number;
@@ -58,6 +63,7 @@ export class ExternalScheduler {
     private readonly storePath?: string,
     private readonly defaultIdleSuspendMs = 1500,
     private readonly onEvent?: ScheduleEventCallback,
+    private readonly inbox?: EventInbox,
   ) {
     this.load();
   }
@@ -91,21 +97,27 @@ export class ExternalScheduler {
 
   create(input: {
     user_id: string;
+    kind?: TimerKind;
     name: string;
     prompt: string;
+    tracker_id?: string;
     delay_ms?: number;
     interval_ms?: number;
     idle_suspend_ms?: number;
   }): ScheduleRecord {
-    const id = `cron_${crypto.randomBytes(6).toString("hex")}`;
+    const kind: TimerKind = input.kind ?? (input.interval_ms && input.interval_ms > 0 ? "schedule" : "schedule");
+    const prefix = kind === "follow_up" ? "fup" : "cron";
+    const id = `${prefix}_${crypto.randomBytes(6).toString("hex")}`;
     const delay = input.delay_ms ?? input.interval_ms ?? 5000;
     const rec: ScheduleRecord = {
       id,
       user_id: input.user_id,
+      kind,
       name: input.name,
       prompt: input.prompt,
+      ...(input.tracker_id ? { tracker_id: input.tracker_id } : {}),
       delay_ms: input.delay_ms,
-      interval_ms: input.interval_ms,
+      interval_ms: kind === "follow_up" ? undefined : input.interval_ms,
       next_run_at: Date.now() + delay,
       idle_suspend_ms: input.idle_suspend_ms ?? this.defaultIdleSuspendMs,
       enabled: true,
@@ -172,6 +184,18 @@ export class ExternalScheduler {
   async triggerNow(id: string): Promise<ScheduleRunLog> {
     const rec = this.schedules.get(id);
     if (!rec) throw new Error(`Schedule ${id} not found`);
+    if (this.inbox) {
+      const queued = await this.inbox.enqueueAndWait(
+        {
+          user_id: rec.user_id,
+          source: rec.kind === "follow_up" ? "follow_up" : "schedule",
+          title: `Timer (${rec.kind}): ${rec.name}`,
+          payload: { schedule_id: rec.id, kind: rec.kind },
+        },
+        () => this.executeSchedule(rec),
+      );
+      return queued.result!;
+    }
     return this.executeSchedule(rec);
   }
 
@@ -180,14 +204,28 @@ export class ExternalScheduler {
     for (const rec of this.schedules.values()) {
       if (!rec.enabled || this.runningIds.has(rec.id)) continue;
       if (rec.next_run_at > 0 && now >= rec.next_run_at) {
-        if (rec.interval_ms && rec.interval_ms > 0) {
+        if (rec.kind !== "follow_up" && rec.interval_ms && rec.interval_ms > 0) {
           rec.next_run_at = now + rec.interval_ms;
         } else {
           rec.enabled = false;
           rec.next_run_at = 0;
         }
         this.persist();
-        void this.executeSchedule(rec);
+        if (this.inbox) {
+          void this.inbox
+            .enqueueAndWait(
+              {
+                user_id: rec.user_id,
+                source: rec.kind === "follow_up" ? "follow_up" : "schedule",
+                title: `Timer (${rec.kind}): ${rec.name}`,
+                payload: { schedule_id: rec.id, kind: rec.kind },
+              },
+              () => this.executeSchedule(rec),
+            )
+            .catch(() => {});
+        } else {
+          void this.executeSchedule(rec);
+        }
       }
     }
   }
@@ -296,7 +334,7 @@ export class ExternalScheduler {
     try {
       const raw = JSON.parse(fs.readFileSync(this.storePath, "utf8")) as ScheduleRecord[];
       for (const rec of raw) {
-        this.schedules.set(rec.id, rec);
+        this.schedules.set(rec.id, { ...rec, kind: rec.kind ?? "schedule" });
       }
     } catch {}
   }

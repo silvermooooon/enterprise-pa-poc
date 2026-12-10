@@ -1,22 +1,29 @@
 import React, { useEffect, useMemo, useState } from "react";
 import type {
+  DreamDiaryEntry,
+  MemoryOverviewResponse,
   PoolStats,
   RuntimeSettings,
   SandboxInfo,
   UnifiedSearchResult,
 } from "../apiClient";
 import {
+  IconBrain,
   IconChat,
   IconClock,
   IconClose,
   IconComputer,
   IconConnections,
+  IconCopy,
   IconFile,
   IconGoals,
   IconLibrary,
+  IconRollback,
   IconSearch,
   IconSettings,
   IconSpace,
+  IconSparkles,
+  IconTrash,
 } from "../icons";
 
 export type ThemePreference = "light" | "dark" | "system";
@@ -226,6 +233,9 @@ interface SettingsModalProps {
   settings: RuntimeSettings | null;
   vmInfo: SandboxInfo | undefined;
   poolStats: PoolStats | null;
+  memoryOverview: MemoryOverviewResponse | null;
+  dreams: DreamDiaryEntry[];
+  dreamBusy: boolean;
   onThemeChange: (pref: ThemePreference) => void;
   onSaveSettings: (patch: {
     provider?: string;
@@ -236,8 +246,16 @@ interface SettingsModalProps {
   }) => Promise<void>;
   onVmAction: (action: "start" | "suspend" | "resume") => Promise<void>;
   onOpenConnections: () => void;
+  onImportMemory: (text: string) => Promise<void>;
+  onResetMemory: () => Promise<void>;
+  onTriggerDream: () => Promise<void>;
+  onRollbackDream: (dreamId: string) => Promise<void>;
+  onUpdateDreamConfig: (patch: { auto_dream_enabled?: boolean }) => Promise<void>;
+  onToast: (msg: string) => void;
   onClose: () => void;
 }
+
+const PORTABLE_MIGRATION_PROMPT = `Export everything you know about my durable preferences, projects, recurring workflows, technical conventions, and key decisions as concise Markdown bullet points. Exclude temporary chat banter, one-off greetings, and any API keys, tokens, or passwords.`;
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   open,
@@ -245,19 +263,32 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   settings,
   vmInfo,
   poolStats,
+  memoryOverview,
+  dreams,
+  dreamBusy,
   onThemeChange,
   onSaveSettings,
   onVmAction,
   onOpenConnections,
+  onImportMemory,
+  onResetMemory,
+  onTriggerDream,
+  onRollbackDream,
+  onUpdateDreamConfig,
+  onToast,
   onClose,
 }) => {
-  const [tab, setTab] = useState<"general" | "model" | "computer" | "connectors">("general");
+  const [tab, setTab] = useState<"general" | "model" | "computer" | "connectors" | "memory">("general");
   const [provider, setProvider] = useState(settings?.provider ?? "mock");
   const [model, setModel] = useState(settings?.model ?? "mock-react-v1");
   const [baseUrl, setBaseUrl] = useState(settings?.base_url ?? "https://api.openai.com/v1");
   const [apiKey, setApiKey] = useState("");
   const [autoSuspendSec, setAutoSuspendSec] = useState(String(settings?.auto_suspend_seconds ?? 60));
   const [saving, setSaving] = useState(false);
+  const [importDraft, setImportDraft] = useState("");
+  const [importing, setImporting] = useState(false);
+  const [confirmReset, setConfirmReset] = useState(false);
+  const [resetting, setResetting] = useState(false);
 
   useEffect(() => {
     if (settings) {
@@ -310,9 +341,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           >
             <IconConnections size={15} /> 连接器
           </button>
+          <button
+            type="button"
+            className={`settings-nav-btn ${tab === "memory" ? "active" : ""}`}
+            data-testid="settings-tab-memory"
+            onClick={() => setTab("memory")}
+          >
+            <IconBrain size={15} /> 记忆与数据
+          </button>
         </div>
 
-        <div className="settings-content">
+        <div className="settings-content" style={{ overflowY: "auto" }}>
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
             <strong style={{ fontSize: 17 }}>
               {tab === "general"
@@ -321,7 +360,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   ? "模型与接口配置"
                   : tab === "computer"
                     ? "专属云电脑配置"
-                    : "连接器与零明文保险库"}
+                    : tab === "memory"
+                      ? "记忆与数据 · Memory & Data"
+                      : "连接器与零明文保险库"}
             </strong>
             <button type="button" className="icon-btn-sm" data-testid="settings-close-btn" onClick={onClose}>
               <IconClose size={16} />
@@ -504,6 +545,162 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 >
                   前往连接器与保险库面板
                 </button>
+              </div>
+            </div>
+          )}
+
+          {tab === "memory" && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 12 }} data-testid="settings-memory-panel">
+              {/* Import Memory (SettingsImportMemoryView) */}
+              <div className="muse-card">
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                  <strong style={{ fontSize: 13.5 }}>导入记忆 · Import Memory</strong>
+                  <button
+                    type="button"
+                    className="muse-btn sm subtle"
+                    data-testid="memory-copy-migration-prompt"
+                    onClick={async () => {
+                      try {
+                        await navigator.clipboard.writeText(PORTABLE_MIGRATION_PROMPT);
+                      } catch {}
+                      onToast("已复制跨平台记忆迁移提示词");
+                    }}
+                  >
+                    <IconCopy size={12} /> 复制迁移提示词
+                  </button>
+                </div>
+                <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                  粘贴外部 AI 导出的记忆快照，系统将自动提取长期事实、过滤临时寒暄与敏感密钥并重建索引。
+                </div>
+                <textarea
+                  className="muse-textarea"
+                  placeholder="- 生产环境默认部署区域为 us-east-1&#10;- 汇报风格偏好简洁要点与量化表格..."
+                  value={importDraft}
+                  onChange={(e) => setImportDraft(e.target.value)}
+                  data-testid="memory-import-textarea"
+                />
+                <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                  <button
+                    type="button"
+                    className="muse-btn sm primary"
+                    disabled={importing || !importDraft.trim()}
+                    data-testid="memory-import-submit"
+                    onClick={async () => {
+                      setImporting(true);
+                      try {
+                        await onImportMemory(importDraft);
+                        setImportDraft("");
+                      } finally {
+                        setImporting(false);
+                      }
+                    }}
+                  >
+                    {importing ? "导入并索引中…" : "导入并索引"}
+                  </button>
+                </div>
+              </div>
+
+              {/* Dreaming Config & Working Context Compaction */}
+              <div className="muse-card">
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                  <div>
+                    <strong style={{ fontSize: 13.5 }}>离线做梦整理 · Dreaming & Context</strong>
+                    <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                      自动压缩阈值：{memoryOverview?.working_context.compact_threshold_tokens ?? 16000} tokens · 待整理片段：
+                      {memoryOverview?.counts.pending_episodes ?? 0} 条
+                    </div>
+                  </div>
+                  <div style={{ display: "inline-flex", gap: 6 }}>
+                    <button
+                      type="button"
+                      className={`muse-btn sm ${memoryOverview?.dream_config.auto_dream_enabled ? "primary" : "subtle"}`}
+                      onClick={() =>
+                        void onUpdateDreamConfig({
+                          auto_dream_enabled: !(memoryOverview?.dream_config.auto_dream_enabled ?? true),
+                        })
+                      }
+                    >
+                      自动整理：{memoryOverview?.dream_config.auto_dream_enabled !== false ? "开启" : "关闭"}
+                    </button>
+                    <button
+                      type="button"
+                      className="muse-btn sm primary"
+                      disabled={dreamBusy}
+                      onClick={() => void onTriggerDream()}
+                    >
+                      <IconSparkles size={12} /> {dreamBusy ? "整理中…" : "立即做梦整理"}
+                    </button>
+                  </div>
+                </div>
+                {dreams.length > 0 && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 4 }}>
+                    {dreams.slice(0, 3).map((d) => (
+                      <div key={d.dream_id} className="dream-diary-item">
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                          <span>{d.summary}</span>
+                          {!d.rolled_back && (
+                            <button
+                              type="button"
+                              className="muse-btn sm subtle"
+                              onClick={() => void onRollbackDream(d.dream_id)}
+                            >
+                              <IconRollback size={11} /> 回滚
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Muse-parity Safe Reset Memory Row (HatchSettingsMemoryResetRow) */}
+              <div className="muse-card" style={{ borderColor: "rgba(239, 68, 68, 0.35)" }}>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+                  <div>
+                    <strong style={{ fontSize: 13.5, color: "var(--status-error)" }}>重置记忆 · Reset Memory</strong>
+                    <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                      安全清空 MEMORY.md 与 memory/* 并重建索引；完整保留 SOUL.md、工作区文件、历史对话与目标。
+                    </div>
+                  </div>
+                  {!confirmReset ? (
+                    <button
+                      type="button"
+                      className="muse-btn sm danger-ghost"
+                      data-testid="memory-reset-trigger"
+                      onClick={() => setConfirmReset(true)}
+                    >
+                      <IconTrash size={12} /> 重置记忆
+                    </button>
+                  ) : (
+                    <div style={{ display: "inline-flex", gap: 6 }}>
+                      <button
+                        type="button"
+                        className="muse-btn sm subtle"
+                        onClick={() => setConfirmReset(false)}
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="button"
+                        className="muse-btn sm danger-ghost"
+                        disabled={resetting}
+                        data-testid="memory-reset-confirm"
+                        onClick={async () => {
+                          setResetting(true);
+                          try {
+                            await onResetMemory();
+                            setConfirmReset(false);
+                          } finally {
+                            setResetting(false);
+                          }
+                        }}
+                      >
+                        {resetting ? "清空中…" : "确认清空记忆"}
+                      </button>
+                    </div>
+                  )}
+                </div>
               </div>
             </div>
           )}

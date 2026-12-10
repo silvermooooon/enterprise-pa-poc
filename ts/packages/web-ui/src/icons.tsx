@@ -331,6 +331,37 @@ export const IconShieldAlert: React.FC<IconProps> = ({ size = 18, className }) =
   </svg>
 );
 
+export const IconSparkles: React.FC<IconProps> = ({ size = 16, className }) => (
+  <svg {...base(size, className)}>
+    <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z" />
+    <path d="M19 16l.9 2.1L22 19l-2.1.9L19 22l-.9-2.1L16 19l2.1-.9L19 16z" />
+  </svg>
+);
+
+export const IconBrain: React.FC<IconProps> = ({ size = 16, className }) => (
+  <svg {...base(size, className)}>
+    <path d="M9.5 3a3.5 3.5 0 0 0-3.4 4.3A3.5 3.5 0 0 0 5 14a3.5 3.5 0 0 0 4.5 6.5V3z" />
+    <path d="M14.5 3a3.5 3.5 0 0 1 3.4 4.3A3.5 3.5 0 0 1 19 14a3.5 3.5 0 0 1-4.5 6.5V3z" />
+  </svg>
+);
+
+export const IconIncognito: React.FC<IconProps> = ({ size = 15, className }) => (
+  <svg {...base(size, className)}>
+    <path d="M2 12h20" />
+    <path d="M5 12 7.5 5.5a2 2 0 0 1 2.4-1.2L12 5l2.1-.7a2 2 0 0 1 2.4 1.2L19 12" />
+    <circle cx="8" cy="17" r="2.5" />
+    <circle cx="16" cy="17" r="2.5" />
+    <path d="M10.5 17h3" />
+  </svg>
+);
+
+export const IconRollback: React.FC<IconProps> = ({ size = 14, className }) => (
+  <svg {...base(size, className)}>
+    <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+    <path d="M3 3v5h5" />
+  </svg>
+);
+
 /** Clean geometric Enterprise PA Agent Avatar Orb (original SVG — zero third-party brand assets). */
 export const AgentOrbAvatar: React.FC<{ size?: number; status?: "idle" | "working" | "attention" | "suspended" }> = ({
   size = 32,
