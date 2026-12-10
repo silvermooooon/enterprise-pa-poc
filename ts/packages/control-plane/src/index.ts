@@ -298,6 +298,19 @@ export interface ApprovalRecord {
   path: string;
   token_id: string;
   status: string;
+  decision_mode?: string;
+  scope?: string;
+  created_at: string;
+  decided_at?: string;
+}
+
+export interface AllowRule {
+  key: string;
+  sandbox_id: string;
+  user_id: string;
+  scope: "destination_domain" | "connector";
+  host?: string;
+  token_id?: string;
   created_at: string;
 }
 
@@ -359,6 +372,40 @@ export class SentinelClient {
 
   deny(id: string) {
     return this.req<{ id: string; status: string }>("POST", `/v1/approvals/${encodeURIComponent(id)}/deny`, {});
+  }
+
+  decideApproval(
+    id: string,
+    decision: "allow_once" | "allow_always" | "deny",
+    scope?: "destination_domain" | "connector",
+  ) {
+    return this.req<{ id: string; status: string; decision?: string; scope?: string; allow_rule?: AllowRule }>(
+      "POST",
+      `/v1/approvals/${encodeURIComponent(id)}/decision`,
+      { decision, ...(scope ? { scope } : {}) },
+    );
+  }
+
+  listAllowRules() {
+    return this.req<{ rules: AllowRule[] }>("GET", "/v1/allow-rules").catch(() => ({ rules: [] as AllowRule[] }));
+  }
+
+  addAllowRule(rule: {
+    sandbox_id: string;
+    user_id: string;
+    scope: "destination_domain" | "connector";
+    host?: string;
+    token_id?: string;
+  }) {
+    return this.req<{ rule: AllowRule }>("POST", "/v1/allow-rules", rule);
+  }
+
+  updateBindingPolicy(tokenId: string, policy: "ALLOW" | "ESCALATE" | "DENY") {
+    return this.req<{ binding: TokenBindingMetadata; policy: string }>(
+      "PATCH",
+      `/v1/bindings/${encodeURIComponent(tokenId)}/policy`,
+      { policy },
+    );
   }
 
   setTaint(sandboxId: string, tainted: boolean) {

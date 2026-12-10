@@ -353,6 +353,46 @@ func (v *Vault) ListBindings(userID string) []TokenBindingMetadata {
 	return out
 }
 
+// UpdateBindingPolicy updates egress policy mode ("ALLOW", "ESCALATE", "DENY") for a binding
+// without ever returning or mutating underlying secret material.
+func (v *Vault) UpdateBindingPolicy(tokenID, policy string) (*TokenBindingMetadata, error) {
+	p := strings.ToUpper(strings.TrimSpace(policy))
+	if p != "ALLOW" && p != "ESCALATE" && p != "DENY" {
+		return nil, fmt.Errorf("invalid policy %q (must be ALLOW, ESCALATE, or DENY)", policy)
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	b, ok := v.byID[tokenID]
+	if !ok {
+		return nil, fmt.Errorf("binding %q not found", tokenID)
+	}
+	switch p {
+	case "ALLOW":
+		b.RequireApprovalMethods = nil
+		b.AllowedMethods = []string{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"}
+	case "ESCALATE":
+		b.AllowedMethods = []string{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"}
+		b.RequireApprovalMethods = []string{"POST", "PUT", "PATCH", "DELETE"}
+	case "DENY":
+		b.RequireApprovalMethods = nil
+		b.AllowedMethods = []string{"__NONE__"}
+	}
+	meta := TokenBindingMetadata{
+		TokenID:                b.TokenID,
+		UserID:                 b.UserID,
+		SandboxID:              b.SandboxID,
+		AllowedHosts:           append([]string(nil), b.AllowedHosts...),
+		AllowedPathPrefixes:    append([]string(nil), b.AllowedPathPrefixes...),
+		AllowedMethods:         append([]string(nil), b.AllowedMethods...),
+		DenyPathPatterns:       append([]string(nil), b.DenyPathPatterns...),
+		RequireApprovalMethods: append([]string(nil), b.RequireApprovalMethods...),
+		BlockWhenTainted:       b.BlockWhenTainted,
+		ExpiresAt:              b.ExpiresAt,
+		CreatedAt:              b.CreatedAt,
+	}
+	return &meta, nil
+}
+
 // ResolveRealSecret retrieves the decrypted real secret for a validated TokenBinding.
 func (v *Vault) ResolveRealSecret(ctx context.Context, binding *TokenBinding) (string, error) {
 	if binding == nil {

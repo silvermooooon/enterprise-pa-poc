@@ -4,7 +4,11 @@ export type UserEventType =
   | "approval_update"
   | "browser_state"
   | "schedule_run"
-  | "thread_updated";
+  | "thread_updated"
+  | "file_updated"
+  | "space_updated"
+  | "connector_updated"
+  | "settings_updated";
 
 export interface UserEventEnvelope {
   id: number;

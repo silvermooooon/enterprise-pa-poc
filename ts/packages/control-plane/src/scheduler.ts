@@ -117,6 +117,52 @@ export class ExternalScheduler {
     return rec;
   }
 
+  update(
+    id: string,
+    patch: {
+      name?: string;
+      prompt?: string;
+      delay_ms?: number;
+      interval_ms?: number;
+      idle_suspend_ms?: number;
+      enabled?: boolean;
+      paused?: boolean;
+    },
+  ): ScheduleRecord | undefined {
+    const rec = this.schedules.get(id);
+    if (!rec) return undefined;
+    if (typeof patch.name === "string" && patch.name.trim()) rec.name = patch.name.trim();
+    if (typeof patch.prompt === "string" && patch.prompt.trim()) rec.prompt = patch.prompt.trim();
+    if (typeof patch.delay_ms === "number" && patch.delay_ms >= 0) rec.delay_ms = patch.delay_ms;
+    if (typeof patch.interval_ms === "number" && patch.interval_ms >= 0) {
+      rec.interval_ms = patch.interval_ms > 0 ? patch.interval_ms : undefined;
+    }
+    if (typeof patch.idle_suspend_ms === "number" && patch.idle_suspend_ms >= 0) {
+      rec.idle_suspend_ms = patch.idle_suspend_ms;
+    }
+    const nextEnabled =
+      typeof patch.paused === "boolean"
+        ? !patch.paused
+        : typeof patch.enabled === "boolean"
+          ? patch.enabled
+          : rec.enabled;
+    rec.enabled = nextEnabled;
+    if (rec.enabled && rec.next_run_at <= 0) {
+      const delay = rec.interval_ms ?? rec.delay_ms ?? 60_000;
+      rec.next_run_at = Date.now() + delay;
+    }
+    this.persist();
+    return rec;
+  }
+
+  cancelIdleSuspend(userId: string): void {
+    const pendingIdle = this.idleTimers.get(userId);
+    if (pendingIdle) {
+      clearTimeout(pendingIdle);
+      this.idleTimers.delete(userId);
+    }
+  }
+
   delete(id: string): boolean {
     const ok = this.schedules.delete(id);
     this.persist();

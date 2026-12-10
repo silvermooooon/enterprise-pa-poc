@@ -61,9 +61,35 @@ export interface ThreadSummary {
   user_id: string;
   title: string;
   is_main: boolean;
+  pinned: boolean;
+  archived: boolean;
+  unread_count: number;
   created_at: string;
   updated_at: string;
   message_count: number;
+}
+
+export interface BrowserTaskInfo {
+  id: string;
+  title: string;
+  url: string;
+  domain: string;
+  status: "idle" | "working" | "needs_you" | "completed" | "failed";
+  reason?: string;
+  thread_id?: string;
+  thumbnail_b64?: string;
+  updated_at: string;
+}
+
+export interface SpaceRecord {
+  id: string;
+  name: string;
+  filename: string;
+  path: string;
+  format: "html" | "md";
+  preview_url: string;
+  size: number;
+  updated_at?: string;
 }
 
 export interface AgentTurnResult {
@@ -147,6 +173,9 @@ interface ThreadState {
   user_id: string;
   title: string;
   is_main: boolean;
+  pinned: boolean;
+  archived: boolean;
+  unread_count: number;
   created_at: string;
   updated_at: string;
   history: ChatMessage[];
@@ -270,16 +299,253 @@ export class AgentHarness {
   private threadsByUser = new Map<string, Map<string, ThreadState>>();
   private lastTakeoverThread = new Map<string, string>();
   private browserEndpoints = new Map<string, BrowserCellEndpoint>();
+  private browserTasks = new Map<string, BrowserTaskInfo[]>();
   private cdpClients = new Map<string, CDPClient>();
+  private activeAborters = new Map<string, AbortController>();
   private initializedWorkspaces = new Set<string>();
   private telemetry = new Map<string, HarnessTelemetry>();
+  public llm: LLMProvider;
 
   constructor(
     private readonly sandboxd: SandboxdClient,
-    public readonly llm: LLMProvider,
+    llm: LLMProvider,
     private readonly cdpProxy?: CDPProxyClient,
     private readonly scheduler?: ExternalScheduler,
-  ) {}
+  ) {
+    this.llm = llm;
+  }
+
+  setLLMProvider(provider: LLMProvider): void {
+    this.llm = provider;
+  }
+
+  registerTurnAbort(userId: string, threadId: string, ac: AbortController): () => void {
+    const key = `${userId}:${threadId}`;
+    this.activeAborters.set(key, ac);
+    return () => {
+      if (this.activeAborters.get(key) === ac) {
+        this.activeAborters.delete(key);
+      }
+    };
+  }
+
+  abortTurn(userId: string, threadId?: string): boolean {
+    let aborted = false;
+    if (threadId) {
+      const key = `${userId}:${threadId}`;
+      const ac = this.activeAborters.get(key);
+      if (ac) {
+        ac.abort();
+        this.activeAborters.delete(key);
+        aborted = true;
+      }
+    } else {
+      for (const [k, ac] of this.activeAborters.entries()) {
+        if (k.startsWith(`${userId}:`)) {
+          ac.abort();
+          this.activeAborters.delete(k);
+          aborted = true;
+        }
+      }
+    }
+    return aborted;
+  }
+
+  getBrowserTasks(userId: string): BrowserTaskInfo[] {
+    return [...(this.browserTasks.get(userId) ?? [])];
+  }
+
+  getActiveBrowserTask(userId: string): BrowserTaskInfo | null {
+    const list = this.browserTasks.get(userId) ?? [];
+    return list.find((t) => t.status === "needs_you" || t.status === "working") ?? list[0] ?? null;
+  }
+
+  private upsertBrowserTask(
+    userId: string,
+    patch: Partial<BrowserTaskInfo> & { status: BrowserTaskInfo["status"] },
+  ): BrowserTaskInfo {
+    let list = this.browserTasks.get(userId);
+    if (!list) {
+      list = [];
+      this.browserTasks.set(userId, list);
+    }
+    const existing = list[0];
+    const now = new Date().toISOString();
+    const url = patch.url ?? existing?.url ?? "";
+    let domain = patch.domain ?? "";
+    if (!domain && url && url !== "about:blank") {
+      try {
+        domain = new URL(url).host;
+      } catch {}
+    }
+    if (!domain) {
+      domain = existing?.domain ?? "";
+    }
+    if (existing && (existing.status === "working" || existing.status === "needs_you" || patch.id === existing.id)) {
+      Object.assign(existing, {
+        ...patch,
+        url,
+        domain,
+        updated_at: now,
+      });
+      return existing;
+    }
+    const created: BrowserTaskInfo = {
+      id: patch.id ?? `btask_${crypto.randomBytes(4).toString("hex")}`,
+      title: patch.title ?? (domain ? `浏览 ${domain}` : "云端浏览器会话"),
+      url,
+      domain,
+      status: patch.status,
+      reason: patch.reason,
+      thread_id: patch.thread_id,
+      thumbnail_b64: patch.thumbnail_b64,
+      updated_at: now,
+    };
+    list.unshift(created);
+    if (list.length > 10) list.length = 10;
+    return created;
+  }
+
+  stopBrowserTask(userId: string): BrowserTaskInfo | null {
+    const list = this.browserTasks.get(userId);
+    if (!list || list.length === 0) return null;
+    const active = list.find((t) => t.status === "working" || t.status === "needs_you") ?? list[0];
+    active.status = "completed";
+    active.reason = "已由用户停止";
+    active.updated_at = new Date().toISOString();
+    return active;
+  }
+
+  async navigateBrowser(
+    userId: string,
+    action: "goto" | "back" | "forward" | "reload",
+    targetUrl?: string,
+  ): Promise<{ ok: boolean; url?: string; title?: string; blocked_by_takeover?: boolean; error?: string }> {
+    try {
+      const cdp = await this.getOrConnectCDP(userId);
+      if (action === "goto" && targetUrl) {
+        const normalized = /^https?:\/\//i.test(targetUrl) ? targetUrl : `https://${targetUrl}`;
+        await cdp.navigate(normalized);
+      } else if (action === "back") {
+        await cdp.send("Runtime.evaluate", { expression: "history.back()", returnByValue: true });
+        await new Promise((r) => setTimeout(r, 350));
+      } else if (action === "forward") {
+        await cdp.send("Runtime.evaluate", { expression: "history.forward()", returnByValue: true });
+        await new Promise((r) => setTimeout(r, 350));
+      } else if (action === "reload") {
+        await cdp.send("Page.reload", {});
+        await cdp.waitForLoad(5000);
+      }
+      const snap = await cdp.getPageSnapshot();
+      let thumb = "";
+      try {
+        thumb = await cdp.screenshotBase64();
+      } catch {}
+      this.upsertBrowserTask(userId, {
+        title: snap.title || "云端浏览器会话",
+        url: snap.url,
+        status: "working",
+        ...(thumb ? { thumbnail_b64: thumb } : {}),
+      });
+      return { ok: true, url: snap.url, title: snap.title };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes("-32099") || msg.includes("CONTROL_OWNED_BY_HUMAN")) {
+        return {
+          ok: false,
+          blocked_by_takeover: true,
+          error: "当前处于人工接管模式（CDP 已锁定保护），请直接在实时画面中操作浏览器。",
+        };
+      }
+      return { ok: false, error: msg };
+    }
+  }
+
+  async deleteFile(userId: string, filePath: string): Promise<{ ok: boolean; path: string }> {
+    const clean = path.posix.normalize(filePath.trim());
+    if (
+      (!clean.startsWith("/home/agent/workspace/") && !clean.startsWith("/home/agent/spaces/")) ||
+      clean.includes("..")
+    ) {
+      throw new Error("Only files under /home/agent/workspace/ or /home/agent/spaces/ can be deleted");
+    }
+    await this.ensureWorkspaceBootstrapped(userId);
+    const quoted = `'${clean.replace(/'/g, "'\\''")}'`;
+    const res = await this.sandboxd.exec(userId, { shell: true, cmd: `rm -f ${quoted}` });
+    if (res.exit_code !== 0) {
+      throw new Error(res.stderr || `Failed to delete ${clean}`);
+    }
+    return { ok: true, path: clean };
+  }
+
+  async listSpaces(userId: string): Promise<SpaceRecord[]> {
+    await this.ensureWorkspaceBootstrapped(userId);
+    await this.sandboxd.exec(userId, { shell: true, cmd: "mkdir -p /home/agent/spaces /home/agent/workspace/spaces" });
+    const [primary, secondary] = await Promise.all([
+      this.sandboxd.listDir(userId, "/home/agent/spaces").catch(() => ({ entries: [] })),
+      this.sandboxd.listDir(userId, "/home/agent/workspace/spaces").catch(() => ({ entries: [] })),
+    ]);
+    const map = new Map<string, SpaceRecord>();
+    const addEntries = (dir: string, entries: Array<{ name: string; is_dir: boolean; size: number }>) => {
+      for (const e of entries) {
+        if (e.is_dir) continue;
+        if (!/\.(html|htm|md|markdown)$/i.test(e.name)) continue;
+        const format: "html" | "md" = /\.html?$/i.test(e.name) ? "html" : "md";
+        const baseName = e.name.replace(/\.(html?|md|markdown)$/i, "");
+        if (!map.has(e.name)) {
+          map.set(e.name, {
+            id: e.name,
+            name: baseName,
+            filename: e.name,
+            path: `${dir}/${e.name}`,
+            format,
+            preview_url: `/spaces/${encodeURIComponent(userId)}/${encodeURIComponent(e.name)}`,
+            size: e.size,
+          });
+        }
+      }
+    };
+    addEntries("/home/agent/spaces", primary.entries);
+    addEntries("/home/agent/workspace/spaces", secondary.entries);
+    return [...map.values()];
+  }
+
+  async createSpace(
+    userId: string,
+    rawName: string,
+    content: string,
+    format: "html" | "md" = "html",
+  ): Promise<SpaceRecord> {
+    await this.ensureWorkspaceBootstrapped(userId);
+    await this.sandboxd.exec(userId, { shell: true, cmd: "mkdir -p /home/agent/spaces /home/agent/workspace/spaces" });
+    const cleanBase = rawName
+      .trim()
+      .replace(/\.(html?|md|markdown)$/i, "")
+      .replace(/[^a-zA-Z0-9._\-\u4e00-\u9fa5]/g, "-")
+      .replace(/-+/g, "-")
+      .replace(/^-|-$/g, "") || `space-${Date.now()}`;
+    const ext = format === "md" ? ".md" : ".html";
+    const filename = `${cleanBase}${ext}`;
+    const fullPath = `/home/agent/spaces/${filename}`;
+    const body =
+      content.trim() ||
+      (format === "html"
+        ? `<!doctype html><html><head><meta charset="utf-8"><title>${cleanBase}</title><style>body{margin:0;padding:28px;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;background:#fcfcfc;color:#111112}.card{max-width:680px;margin:0 auto;background:#fff;border:1px solid rgba(0,0,0,.08);border-radius:18px;padding:24px}</style></head><body><div class="card"><h1>${cleanBase}</h1><p>持久化企业 Space 空间已创建于隔离云电脑中。</p></div></body></html>`
+        : `# ${cleanBase}\n\n持久化企业 Space 空间已创建于隔离云电脑中。\n`);
+    const written = await this.sandboxd.writeFile(userId, fullPath, body);
+    // Mirror into /home/agent/workspace/spaces for workspace visibility
+    await this.sandboxd.writeFile(userId, `/home/agent/workspace/spaces/${filename}`, body).catch(() => {});
+    return {
+      id: filename,
+      name: cleanBase,
+      filename,
+      path: fullPath,
+      format,
+      preview_url: `/spaces/${encodeURIComponent(userId)}/${encodeURIComponent(filename)}`,
+      size: written.written,
+      updated_at: new Date().toISOString(),
+    };
+  }
 
   private ensureUserThreads(userId: string): Map<string, ThreadState> {
     let map = this.threadsByUser.get(userId);
@@ -289,8 +555,11 @@ export class AgentHarness {
       map.set("main", {
         id: "main",
         user_id: userId,
-        title: "主聊天",
+        title: "主对话",
         is_main: true,
+        pinned: true,
+        archived: false,
+        unread_count: 0,
         created_at: now,
         updated_at: now,
         history: [{ role: "system", content: AGENT_SYSTEM_PROMPT }],
@@ -310,8 +579,11 @@ export class AgentHarness {
       t = {
         id,
         user_id: userId,
-        title: id === "main" ? "主聊天" : `支线对话`,
+        title: id === "main" ? "主对话" : `子对话`,
         is_main: id === "main",
+        pinned: id === "main",
+        archived: false,
+        unread_count: 0,
         created_at: now,
         updated_at: now,
         history: [{ role: "system", content: AGENT_SYSTEM_PROMPT }],
@@ -328,18 +600,25 @@ export class AgentHarness {
       user_id: t.user_id,
       title: t.title,
       is_main: t.is_main,
+      pinned: t.pinned,
+      archived: t.archived,
+      unread_count: t.unread_count,
       created_at: t.created_at,
       updated_at: t.updated_at,
       message_count: t.turns.length,
     };
   }
 
-  listThreads(userId: string): ThreadSummary[] {
+  listThreads(userId: string, includeArchived = false): ThreadSummary[] {
     const map = this.ensureUserThreads(userId);
-    const all = [...map.values()];
+    let all = [...map.values()];
+    if (!includeArchived) {
+      all = all.filter((t) => t.is_main || !t.archived);
+    }
     all.sort((a, b) => {
       if (a.is_main && !b.is_main) return -1;
       if (!a.is_main && b.is_main) return 1;
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
       return b.updated_at.localeCompare(a.updated_at);
     });
     return all.map((t) => this.toThreadSummary(t));
@@ -353,8 +632,11 @@ export class AgentHarness {
     const rec: ThreadState = {
       id,
       user_id: userId,
-      title: title?.trim() || `支线对话 #${sideCount}`,
+      title: title?.trim() || `子对话 #${sideCount}`,
       is_main: false,
+      pinned: false,
+      archived: false,
+      unread_count: 0,
       created_at: now,
       updated_at: now,
       history: [{ role: "system", content: AGENT_SYSTEM_PROMPT }],
@@ -362,6 +644,31 @@ export class AgentHarness {
     };
     map.set(id, rec);
     return this.toThreadSummary(rec);
+  }
+
+  updateThread(
+    userId: string,
+    threadId: string,
+    patch: { title?: string; pinned?: boolean; archived?: boolean; unread_count?: number },
+  ): ThreadSummary | null {
+    const map = this.ensureUserThreads(userId);
+    const t = map.get(threadId);
+    if (!t) return null;
+    if (typeof patch.title === "string" && patch.title.trim()) {
+      t.title = patch.title.trim();
+    }
+    if (typeof patch.pinned === "boolean" && !t.is_main) {
+      t.pinned = patch.pinned;
+    }
+    if (typeof patch.archived === "boolean" && !t.is_main) {
+      t.archived = patch.archived;
+      if (patch.archived) t.pinned = false;
+    }
+    if (typeof patch.unread_count === "number" && patch.unread_count >= 0) {
+      t.unread_count = patch.unread_count;
+    }
+    t.updated_at = new Date().toISOString();
+    return this.toThreadSummary(t);
   }
 
   deleteThread(userId: string, threadId: string): boolean {
@@ -427,6 +734,7 @@ export class AgentHarness {
   }
 
   async ensureWorkspaceBootstrapped(userId: string, onStatus?: (msg: string) => void): Promise<void> {
+    this.scheduler?.cancelIdleSuspend(userId);
     let needsCreate = false;
     let needsResume = false;
     try {
@@ -481,6 +789,14 @@ export class AgentHarness {
       await prev.close();
       this.cdpClients.delete(userId);
     }
+    if ((this.browserTasks.get(userId) ?? []).length === 0) {
+      this.upsertBrowserTask(userId, {
+        title: "云端浏览器会话",
+        url: "about:blank",
+        domain: "cloud-browser",
+        status: "working",
+      });
+    }
     return ep;
   }
 
@@ -513,6 +829,11 @@ export class AgentHarness {
     await this.cdpProxy.setMode("PAUSING_AGENT");
     await new Promise((r) => setTimeout(r, 150));
     await this.cdpProxy.setMode("HUMAN_TAKEOVER");
+    this.upsertBrowserTask(userId, {
+      status: "needs_you",
+      reason,
+      thread_id: threadId ?? this.lastTakeoverThread.get(userId),
+    });
     return { mode: "HUMAN_TAKEOVER", reason };
   }
 
@@ -546,6 +867,13 @@ export class AgentHarness {
     await client.waitForLoad(4000);
     const snap = await client.getPageSnapshot();
     const shotB64 = await client.screenshotBase64();
+    this.upsertBrowserTask(userId, {
+      title: snap.title || "云端浏览器会话",
+      url: snap.url,
+      status: "working",
+      reason: "人工接管已完成，Agent 正在继续执行",
+      thumbnail_b64: shotB64 || undefined,
+    });
 
     const targetThreadId = threadId ?? this.lastTakeoverThread.get(userId) ?? "main";
     const thread = this.getOrCreateThread(userId, targetThreadId);
@@ -637,7 +965,7 @@ export class AgentHarness {
     history.push({ role: "user", content: promptWithAttachments });
 
     // Auto-title Side Chat on first user message if it still has a generic default title
-    if (!thread.is_main && thread.turns.length === 0 && /^支线对话/.test(thread.title) && prompt.trim()) {
+    if (!thread.is_main && thread.turns.length === 0 && /^(支线对话|子对话)/.test(thread.title) && prompt.trim()) {
       const clean = prompt.trim().replace(/\s+/g, " ");
       thread.title = clean.length > 20 ? `${clean.slice(0, 20)}…` : clean;
     }
@@ -812,6 +1140,16 @@ export class AgentHarness {
       ...(aborted ? { aborted: true } : {}),
     };
 
+    if (!takeoverRequested && steps.some((s) => s.tool.startsWith("browser_"))) {
+      const active = this.getActiveBrowserTask(userId);
+      if (active && active.status === "working") {
+        this.upsertBrowserTask(userId, {
+          id: active.id,
+          status: "completed",
+        });
+      }
+    }
+
     thread.turns.push(structuredTurn);
     thread.updated_at = completedAt;
 
@@ -880,6 +1218,7 @@ export class AgentHarness {
           const fileName = rawName.endsWith(".html") ? rawName : `${rawName}.html`;
           const fullPath = `/home/agent/spaces/${fileName}`;
           await this.sandboxd.writeFile(userId, fullPath, String(args.html ?? ""));
+          await this.sandboxd.writeFile(userId, `/home/agent/workspace/spaces/${fileName}`, String(args.html ?? "")).catch(() => {});
           spacesCreated.push(fileName);
           const previewUrl = `/spaces/${encodeURIComponent(userId)}/${encodeURIComponent(fileName)}`;
           recordArtifact({ kind: "space", path: fullPath, name: fileName, preview_url: previewUrl });
@@ -887,12 +1226,40 @@ export class AgentHarness {
         }
         case "browser_navigate": {
           const cdp = await this.getOrConnectCDP(userId);
-          await cdp.navigate(String(args.url ?? "about:blank"));
+          const targetUrl = String(args.url ?? "about:blank");
+          this.upsertBrowserTask(userId, {
+            title: `正在打开 ${targetUrl}`,
+            url: targetUrl,
+            status: "working",
+            thread_id: threadId,
+          });
+          await cdp.navigate(targetUrl);
+          let thumb = "";
+          try {
+            thumb = await cdp.screenshotBase64();
+          } catch {}
+          this.upsertBrowserTask(userId, {
+            url: targetUrl,
+            status: "working",
+            thread_id: threadId,
+            ...(thumb ? { thumbnail_b64: thumb } : {}),
+          });
           return JSON.stringify({ ok: true, navigated: args.url });
         }
         case "browser_snapshot": {
           const cdp = await this.getOrConnectCDP(userId);
           const snap = await cdp.getPageSnapshot();
+          let thumb = "";
+          try {
+            thumb = await cdp.screenshotBase64();
+          } catch {}
+          this.upsertBrowserTask(userId, {
+            title: snap.title || "云端浏览器会话",
+            url: snap.url,
+            status: "working",
+            thread_id: threadId,
+            ...(thumb ? { thumbnail_b64: thumb } : {}),
+          });
           return JSON.stringify(snap);
         }
         case "browser_click": {

@@ -42,17 +42,30 @@ type AuditEvent struct {
 }
 
 type ApprovalRequest struct {
-	ID         string    `json:"id"`
-	SandboxID  string    `json:"sandbox_id"`
-	UserID     string    `json:"user_id"`
-	Method     string    `json:"method"`
-	URL        string    `json:"url"`
-	Host       string    `json:"host"`
-	Path       string    `json:"path"`
-	TokenID    string    `json:"token_id"`
-	Status     string    `json:"status"` // PENDING, APPROVED, DENIED, TIMEOUT
-	CreatedAt  time.Time `json:"created_at"`
-	decisionCh chan bool
+	ID           string    `json:"id"`
+	SandboxID    string    `json:"sandbox_id"`
+	UserID       string    `json:"user_id"`
+	Method       string    `json:"method"`
+	URL          string    `json:"url"`
+	Host         string    `json:"host"`
+	Path         string    `json:"path"`
+	TokenID      string    `json:"token_id"`
+	Status       string    `json:"status"` // PENDING, APPROVED, DENIED, TIMEOUT
+	DecisionMode string    `json:"decision_mode,omitempty"`
+	Scope        string    `json:"scope,omitempty"`
+	CreatedAt    time.Time `json:"created_at"`
+	DecidedAt    *time.Time `json:"decided_at,omitempty"`
+	decisionCh   chan bool
+}
+
+type AllowRule struct {
+	Key       string    `json:"key"`
+	SandboxID string    `json:"sandbox_id"`
+	UserID    string    `json:"user_id"`
+	Scope     string    `json:"scope"` // destination_domain | connector
+	Host      string    `json:"host,omitempty"`
+	TokenID   string    `json:"token_id,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 type SentinelConfig struct {
@@ -73,6 +86,7 @@ type SentinelProxy struct {
 	mu            sync.RWMutex
 	tainted       map[string]bool
 	approvals     map[string]*ApprovalRequest
+	allowRules    map[string]AllowRule
 	audit         []AuditEvent
 	hostOverrides map[string]string
 	reverseMap    map[string]string
@@ -98,6 +112,7 @@ func NewSentinelProxy(cfg SentinelConfig) *SentinelProxy {
 		cfg:           cfg,
 		tainted:       make(map[string]bool),
 		approvals:     make(map[string]*ApprovalRequest),
+		allowRules:    make(map[string]AllowRule),
 		hostOverrides: overrides,
 		reverseMap:    revMap,
 	}
@@ -407,12 +422,16 @@ func (sp *SentinelProxy) evaluateAndPrepareRequest(ctx context.Context, inReq *h
 		}
 		// 6. Method check: ESCALATE vs ALLOW vs DENY
 		if containsString(binding.RequireApprovalMethods, method) {
-			approved, reason := sp.waitForApproval(ctx, id, method, inReq.URL.String(), targetHost, reqPath, binding.TokenID)
-			if !approved {
-				sp.recordAudit(id, method, targetHost, reqPath, "ESCALATE_DENIED", reason, http.StatusForbidden)
-				return nil, nil, http.StatusForbidden, "approval_denied", reason
+			if sp.matchesAllowRule(id.SandboxID, targetHost, binding.TokenID) {
+				sp.recordAudit(id, method, targetHost, reqPath, "ALLOW", "always_allow_rule", http.StatusOK)
+			} else {
+				approved, reason := sp.waitForApproval(ctx, id, method, inReq.URL.String(), targetHost, reqPath, binding.TokenID)
+				if !approved {
+					sp.recordAudit(id, method, targetHost, reqPath, "ESCALATE_DENIED", reason, http.StatusForbidden)
+					return nil, nil, http.StatusForbidden, "approval_denied", reason
+				}
+				sp.recordAudit(id, method, targetHost, reqPath, "ESCALATE_APPROVED", "human_approved", http.StatusOK)
 			}
-			sp.recordAudit(id, method, targetHost, reqPath, "ESCALATE_APPROVED", "human_approved", http.StatusOK)
 		} else if len(binding.AllowedMethods) > 0 && !containsString(binding.AllowedMethods, method) {
 			sp.recordAudit(id, method, targetHost, reqPath, "DENY", "method_not_allowed", http.StatusForbidden)
 			return nil, nil, http.StatusForbidden, "method_not_allowed", fmt.Sprintf("method %q not allowed", method)
@@ -545,6 +564,46 @@ func (sp *SentinelProxy) AdminHandler() http.Handler {
 		userFilter := r.URL.Query().Get("user_id")
 		writeJSON(w, http.StatusOK, map[string]any{"bindings": sp.cfg.Vault.ListBindings(userFilter)})
 	})
+	mux.HandleFunc("PATCH /v1/bindings/{token_id}/policy", func(w http.ResponseWriter, r *http.Request) {
+		tokenID := r.PathValue("token_id")
+		var body struct {
+			Policy string `json:"policy"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		meta, err := sp.cfg.Vault.UpdateBindingPolicy(tokenID, body.Policy)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"binding": meta, "policy": strings.ToUpper(strings.TrimSpace(body.Policy))})
+	})
+	mux.HandleFunc("GET /v1/allow-rules", func(w http.ResponseWriter, r *http.Request) {
+		sp.mu.RLock()
+		rules := make([]AllowRule, 0, len(sp.allowRules))
+		for _, rule := range sp.allowRules {
+			rules = append(rules, rule)
+		}
+		sp.mu.RUnlock()
+		writeJSON(w, http.StatusOK, map[string]any{"rules": rules})
+	})
+	mux.HandleFunc("POST /v1/allow-rules", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			SandboxID string `json:"sandbox_id"`
+			UserID    string `json:"user_id"`
+			Scope     string `json:"scope"`
+			Host      string `json:"host"`
+			TokenID   string `json:"token_id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		rule := sp.addAllowRule(body.SandboxID, body.UserID, body.Scope, body.Host, body.TokenID)
+		writeJSON(w, http.StatusOK, map[string]any{"rule": rule})
+	})
 	mux.HandleFunc("GET /v1/approvals", func(w http.ResponseWriter, r *http.Request) {
 		statusFilter := r.URL.Query().Get("status")
 		sp.mu.RLock()
@@ -559,10 +618,32 @@ func (sp *SentinelProxy) AdminHandler() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]any{"approvals": out})
 	})
 	mux.HandleFunc("POST /v1/approvals/{id}/approve", func(w http.ResponseWriter, r *http.Request) {
-		sp.decideApproval(w, r.PathValue("id"), true)
+		sp.decideApproval(w, r.PathValue("id"), true, "allow_once", "")
 	})
 	mux.HandleFunc("POST /v1/approvals/{id}/deny", func(w http.ResponseWriter, r *http.Request) {
-		sp.decideApproval(w, r.PathValue("id"), false)
+		sp.decideApproval(w, r.PathValue("id"), false, "deny", "")
+	})
+	mux.HandleFunc("POST /v1/approvals/{id}/decision", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Decision string `json:"decision"`
+			Scope    string `json:"scope"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		dec := strings.ToLower(strings.TrimSpace(body.Decision))
+		switch dec {
+		case "allow_once", "approve":
+			sp.decideApproval(w, r.PathValue("id"), true, "allow_once", "")
+		case "allow_always":
+			scope := strings.ToLower(strings.TrimSpace(body.Scope))
+			if scope == "" {
+				scope = "destination_domain"
+			}
+			sp.decideApproval(w, r.PathValue("id"), true, "allow_always", scope)
+		case "deny":
+			sp.decideApproval(w, r.PathValue("id"), false, "deny", "")
+		default:
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid decision"})
+		}
 	})
 	mux.HandleFunc("POST /v1/taint/{sandbox_id}", func(w http.ResponseWriter, r *http.Request) {
 		sbID := r.PathValue("sandbox_id")
@@ -617,7 +698,47 @@ func (sp *SentinelProxy) AdminHandler() http.Handler {
 	return mux
 }
 
-func (sp *SentinelProxy) decideApproval(w http.ResponseWriter, id string, approve bool) {
+func (sp *SentinelProxy) matchesAllowRule(sandboxID, host, tokenID string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	sp.mu.RLock()
+	defer sp.mu.RUnlock()
+	if _, ok := sp.allowRules[sandboxID+"|host|"+h]; ok {
+		return true
+	}
+	if tokenID != "" {
+		if _, ok := sp.allowRules[sandboxID+"|token|"+tokenID]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (sp *SentinelProxy) addAllowRule(sandboxID, userID, scope, host, tokenID string) AllowRule {
+	h := strings.ToLower(strings.TrimSpace(host))
+	sc := strings.ToLower(strings.TrimSpace(scope))
+	if sc != "connector" {
+		sc = "destination_domain"
+	}
+	key := sandboxID + "|host|" + h
+	if sc == "connector" && tokenID != "" {
+		key = sandboxID + "|token|" + tokenID
+	}
+	rule := AllowRule{
+		Key:       key,
+		SandboxID: sandboxID,
+		UserID:    userID,
+		Scope:     sc,
+		Host:      h,
+		TokenID:   tokenID,
+		CreatedAt: time.Now().UTC(),
+	}
+	sp.mu.Lock()
+	sp.allowRules[key] = rule
+	sp.mu.Unlock()
+	return rule
+}
+
+func (sp *SentinelProxy) decideApproval(w http.ResponseWriter, id string, approve bool, mode, scope string) {
 	sp.mu.Lock()
 	ar, ok := sp.approvals[id]
 	if !ok {
@@ -631,17 +752,36 @@ func (sp *SentinelProxy) decideApproval(w http.ResponseWriter, id string, approv
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "already decided", "status": st})
 		return
 	}
+	now := time.Now().UTC()
+	ar.DecidedAt = &now
+	ar.DecisionMode = mode
+	ar.Scope = scope
 	if approve {
 		ar.Status = "APPROVED"
 	} else {
 		ar.Status = "DENIED"
 	}
+	sbID := ar.SandboxID
+	uid := ar.UserID
+	host := ar.Host
+	tokID := ar.TokenID
 	sp.mu.Unlock()
+
+	var createdRule *AllowRule
+	if approve && mode == "allow_always" {
+		r := sp.addAllowRule(sbID, uid, scope, host, tokID)
+		createdRule = &r
+	}
+
 	select {
 	case ar.decisionCh <- approve:
 	default:
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"id": id, "status": ar.Status})
+	resp := map[string]any{"id": id, "status": ar.Status, "decision": mode, "scope": scope}
+	if createdRule != nil {
+		resp["allow_rule"] = createdRule
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
