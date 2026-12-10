@@ -1,0 +1,26 @@
+[Unit]
+Description=Enterprise PA Sandbox Daemon (Firecracker Linux Driver)
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/sandboxd \
+  --listen 127.0.0.1:18080 \
+  --uds /run/pa-sandboxd.sock \
+  --golden-dir /var/lib/pa-sandboxes/images/golden \
+  --work-dir /var/lib/pa-sandboxes/sandboxes \
+  --sentinel-sock /run/pa-sentinel.sock \
+  --max-active-vms 32 \
+  --max-active-ram-mib 49152
+Environment=FIRECRACKER_BIN=/usr/local/bin/firecracker
+Environment=FIRECRACKER_USE_UFFD=true
+Environment=FIRECRACKER_CGROUP_ROOT=/sys/fs/cgroup/pa-sandboxes
+Environment=AWS_REGION=us-west-2
+Environment=AWS_SNAPSHOT_S3_BUCKET=enterprise-pa-cold-snapshots
+Environment=AWS_SNAPSHOT_S3_PREFIX=firecracker-warm-to-cold
+Restart=always
+RestartSec=2
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target

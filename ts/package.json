@@ -1,0 +1,24 @@
+{
+  "name": "enterprise-pa-ts",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/control-plane",
+    "packages/web-ui",
+    "verify"
+  ],
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "verify:01": "tsx verify/verify_01_isolation.ts",
+    "verify:02": "tsx verify/verify_02_resource_reuse.ts",
+    "verify:03": "tsx verify/verify_03_suspend_resume.ts",
+    "verify:04": "tsx verify/verify_04_compute_sharing.ts",
+    "verify:07": "tsx verify/verify_07_surrogate_auth_egress.ts",
+    "verify:stage1": "tsx verify/run_all.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}
