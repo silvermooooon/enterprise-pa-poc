@@ -25,9 +25,9 @@ Enterprise Personal Agent (Meta Muse-inspired) local-isomorphic PoC and AWS prod
 │   └── browser-cell/        # Isolated browser-ns (uid=1001) launcher & flock/SingletonLock/Preferences supervisor
 ├── ts/
 │   ├── packages/
-│   │   ├── control-plane/   # Orchestrator API, 7x24 External Cron Scheduler, Agent Harness (MockLLM + OpenAI-compatible), CDP & RFB clients
-│   │   └── web-ui/          # Muse-inspired React + Vite console (Chat+Approvals / VM Status+Terminal / Live RFB Canvas+Takeover / Files+Spaces+Scheduler)
-│   └── verify/              # 7 independent real-microVM acceptance scripts + consolidated run_all.ts
+│   │   ├── control-plane/   # Decoupled /api/v1 Backend (Side Chats, SSE streaming + Last-Event-ID events, 7x24 Scheduler, Agent Harness, CDP/RFB)
+│   │   └── web-ui/          # Meta Muse-inspired decoupled React + Vite SPA (Light/Dark, 3-column chat, inline cards, collapsible Workbench Drawer)
+│   └── verify/              # 7 real-microVM acceptance scripts + 6 real-browser UX cases (verify_ux_cases.ts) + run_all.ts
 ├── deploy/aws/              # AWS EC2 (c8i/m8i/.metal) Firecracker + S3 + KMS deployment manifests
 └── scripts/dev.sh           # 1-command local stack startup
 ```
@@ -75,7 +75,7 @@ LLM_PROVIDER=openai OPENAI_API_KEY="sk-..." OPENAI_MODEL="gpt-6-luna" npm run ve
 LLM_PROVIDER=openai OPENAI_API_KEY="sk-..." OPENAI_MODEL="gpt-6-luna" npm run verify:06
 ```
 
-## Automated Verification Suite (7 Independent Scripts)
+## Automated Verification Suite (7 Backend/VM Scripts + 6 Real-Browser UX Cases)
 
 Run all 7 real-microVM acceptance scripts end-to-end:
 ```bash
@@ -83,7 +83,19 @@ cd ts
 npm run verify:all
 ```
 
-Or run any capability independently:
+Run the 6 end-to-end real-browser Meta Muse UX acceptance cases (drives local Google Chrome against real Vite Web UI + real Control Plane `/api/v1` + real Apple VZ microVMs + real Chromium 136 Browser Cell + Sentinel Proxy, capturing Retina PNG screenshots into `data/ux-verify-shots/`):
+```bash
+cd ts
+npm run verify:ux
+```
+- `case_01_chat_upload_artifacts_space` — Light Mode file upload (`sales.json`), SSE execution timeline, rendered Markdown prose, inline Artifact & HTML Space cards, and sandboxed Space preview in Right Workbench Drawer
+- `case_02_side_chats_shared_vm` — Side Chat isolated thread context sharing the same persistent Cloud VM (`/home/agent/workspace/report.md`)
+- `case_03_browser_takeover_ux` — Top Browser Task Banner + Inline Takeover Card, live `1280×720` RFB `<canvas>` (`HUMAN_TAKEOVER` / `INPUT UNLOCKED`), real Login+MFA, and `交还给 Agent` (`AGENT_ACTIVE` + `DASHBOARD_SECRET_VALUE_OK`)
+- `case_04_sentinel_approval_card_ux` — Inline Sentinel Approval Cards in chat (`POST http://api.corp.local/v1/reports` Approve → 200 with real secret, Deny → 403)
+- `case_05_suspend_and_cron_wake_ux` — 1-click VM Suspend (0.0 MiB) + 7×24 Sidebar Schedule auto-wake (`Resume > 0ms`, `CRON_WAKE_OK`) + auto-suspend
+- `case_06_multi_user_isolation_and_dark_mode` — Clean `user_a` ↔ `user_b` UI state reset + Muse Dark Mode (`#181819`) + `/api/v1` multi-client (`desktop`/`mobile`) & `Last-Event-ID` SSE replay
+
+Or run any backend/microVM capability independently:
 - `npm run verify:01` — Multi-user hardware microVM isolation (`user_a`/`user_b`, air-gapped `no_net`, persistent volumes)
 - `npm run verify:02` — APFS `cp -c` CoW disk cloning (< 200ms, 0% physical delta, immutable Golden SHA-256)
 - `npm run verify:03` — True RAM + disk Suspend/Resume (0 MiB host RSS, same PID & monotonic counter, < 1s clock sync)
@@ -106,4 +118,4 @@ npm run typecheck
 npm run build
 ```
 
-See [docs/architecture-blueprint.md](docs/architecture-blueprint.md) for the complete architecture specification.
+See [docs/architecture-blueprint.md](docs/architecture-blueprint.md) for the complete architecture specification and [docs/api-contract.md](docs/api-contract.md) for the decoupled multi-client `/api/v1` REST + SSE + WebSocket contract (Web / Desktop / Mobile).

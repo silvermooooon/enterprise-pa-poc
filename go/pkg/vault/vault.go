@@ -312,6 +312,47 @@ func (v *Vault) FindSurrogatesInString(s string) []string {
 	return found
 }
 
+// TokenBindingMetadata exposes safe policy metadata without secret material or token hashes.
+type TokenBindingMetadata struct {
+	TokenID                string    `json:"token_id"`
+	UserID                 string    `json:"user_id"`
+	SandboxID              string    `json:"sandbox_id"`
+	AllowedHosts           []string  `json:"allowed_hosts"`
+	AllowedPathPrefixes    []string  `json:"allowed_path_prefixes,omitempty"`
+	AllowedMethods         []string  `json:"allowed_methods,omitempty"`
+	DenyPathPatterns       []string  `json:"deny_path_patterns,omitempty"`
+	RequireApprovalMethods []string  `json:"require_approval_methods,omitempty"`
+	BlockWhenTainted       bool      `json:"block_when_tainted"`
+	ExpiresAt              time.Time `json:"expires_at"`
+	CreatedAt              time.Time `json:"created_at"`
+}
+
+// ListBindings returns safe non-secret metadata for active token bindings (optionally filtered by userID).
+func (v *Vault) ListBindings(userID string) []TokenBindingMetadata {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	out := make([]TokenBindingMetadata, 0, len(v.byID))
+	for _, b := range v.byID {
+		if userID != "" && b.UserID != userID {
+			continue
+		}
+		out = append(out, TokenBindingMetadata{
+			TokenID:                b.TokenID,
+			UserID:                 b.UserID,
+			SandboxID:              b.SandboxID,
+			AllowedHosts:           append([]string(nil), b.AllowedHosts...),
+			AllowedPathPrefixes:    append([]string(nil), b.AllowedPathPrefixes...),
+			AllowedMethods:         append([]string(nil), b.AllowedMethods...),
+			DenyPathPatterns:       append([]string(nil), b.DenyPathPatterns...),
+			RequireApprovalMethods: append([]string(nil), b.RequireApprovalMethods...),
+			BlockWhenTainted:       b.BlockWhenTainted,
+			ExpiresAt:              b.ExpiresAt,
+			CreatedAt:              b.CreatedAt,
+		})
+	}
+	return out
+}
+
 // ResolveRealSecret retrieves the decrypted real secret for a validated TokenBinding.
 func (v *Vault) ResolveRealSecret(ctx context.Context, binding *TokenBinding) (string, error) {
 	if binding == nil {

@@ -3,6 +3,7 @@ import React, { useEffect, useRef, useState } from "react";
 interface BrowserCanvasProps {
   vncWsUrl: string | null;
   interactive: boolean;
+  connectKey?: number;
 }
 
 /**
@@ -10,18 +11,25 @@ interface BrowserCanvasProps {
  * Renders real guest Chromium frames from host cdp-proxy (/vnc) and forwards
  * mouse/keyboard input ONLY when interactive (HUMAN_TAKEOVER) is active.
  */
-export const BrowserCanvas: React.FC<BrowserCanvasProps> = ({ vncWsUrl, interactive }) => {
+export const BrowserCanvas: React.FC<BrowserCanvasProps> = ({ vncWsUrl, interactive, connectKey = 0 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const interactiveRef = useRef(interactive);
   interactiveRef.current = interactive;
 
-  const [status, setStatus] = useState<string>("disconnected");
+  const [status, setStatus] = useState<string>("未启动");
   const [dims, setDims] = useState<{ w: number; h: number }>({ w: 1280, h: 720 });
+  const [framesReceived, setFramesReceived] = useState(0);
 
   useEffect(() => {
+    setFramesReceived(0);
     if (!vncWsUrl) {
-      setStatus("browser cell not started");
+      setStatus("云端浏览器未启动");
+      const canvas = canvasRef.current;
+      const ctx = canvas?.getContext("2d");
+      if (canvas && ctx) {
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+      }
       return;
     }
 
@@ -36,7 +44,7 @@ export const BrowserCanvas: React.FC<BrowserCanvasProps> = ({ vncWsUrl, interact
     const ws = new WebSocket(vncWsUrl, "binary");
     ws.binaryType = "arraybuffer";
     wsRef.current = ws;
-    setStatus("connecting...");
+    setStatus("正在连接 RFB 实时画面…");
 
     const sendBytes = (bytes: Uint8Array) => {
       if (ws.readyState === WebSocket.OPEN) ws.send(bytes);
@@ -110,7 +118,6 @@ export const BrowserCanvas: React.FC<BrowserCanvasProps> = ({ vncWsUrl, interact
         if (stage === "name") {
           if (rxBuf.length < expected) return;
           consume(expected);
-          // SetPixelFormat: 32bpp RGBA little-endian
           const spf = new Uint8Array(20);
           const dv = new DataView(spf.buffer);
           spf[0] = 0;
@@ -121,11 +128,10 @@ export const BrowserCanvas: React.FC<BrowserCanvasProps> = ({ vncWsUrl, interact
           dv.setUint16(8, 255, false);
           dv.setUint16(10, 255, false);
           dv.setUint16(12, 255, false);
-          spf[14] = 0; // R
-          spf[15] = 8; // G
-          spf[16] = 16; // B
+          spf[14] = 0;
+          spf[15] = 8;
+          spf[16] = 16;
           sendBytes(spf);
-          // SetEncodings: Raw (0)
           const se = new Uint8Array(8);
           const sedv = new DataView(se.buffer);
           se[0] = 2;
@@ -134,9 +140,9 @@ export const BrowserCanvas: React.FC<BrowserCanvasProps> = ({ vncWsUrl, interact
           sendBytes(se);
 
           stage = "loop";
-          setStatus(`live ${width}x${height}`);
+          setStatus(`实时流 ${width}×${height}`);
           requestUpdate(false);
-          pollTimer = window.setInterval(() => requestUpdate(true), 250);
+          pollTimer = window.setInterval(() => requestUpdate(true), 220);
           continue;
         }
         if (stage === "loop") {
@@ -175,6 +181,9 @@ export const BrowserCanvas: React.FC<BrowserCanvasProps> = ({ vncWsUrl, interact
                 }
                 ctx.putImageData(img, r.x, r.y);
               }
+              if (rects.length > 0) {
+                setFramesReceived((n) => n + 1);
+              }
             }
             continue;
           }
@@ -199,10 +208,10 @@ export const BrowserCanvas: React.FC<BrowserCanvasProps> = ({ vncWsUrl, interact
       processBuffer();
     };
     ws.onclose = () => {
-      if (!cancelled) setStatus("disconnected");
+      if (!cancelled) setStatus("连接已断开");
     };
     ws.onerror = () => {
-      if (!cancelled) setStatus("stream error");
+      if (!cancelled) setStatus("画面流等待重连");
     };
 
     return () => {
@@ -210,7 +219,7 @@ export const BrowserCanvas: React.FC<BrowserCanvasProps> = ({ vncWsUrl, interact
       if (pollTimer !== null) clearInterval(pollTimer);
       ws.close();
     };
-  }, [vncWsUrl]);
+  }, [vncWsUrl, connectKey]);
 
   const sendPointer = (e: React.MouseEvent<HTMLCanvasElement>, buttons: number) => {
     if (!interactiveRef.current || !wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
@@ -245,26 +254,38 @@ export const BrowserCanvas: React.FC<BrowserCanvasProps> = ({ vncWsUrl, interact
   };
 
   return (
-    <div className="canvas-wrap">
-      <div className="canvas-meta">
-        <span>RFB Stream: {status}</span>
-        <span>{interactive ? "INPUT UNLOCKED (HUMAN)" : "VIEW ONLY (LOCKED AT HOST GATE)"}</span>
+    <div className="rfb-wrap" data-testid="rfb-viewer">
+      <div className="rfb-meta">
+        <span className="rfb-status" data-testid="rfb-stream-status">
+          <span className={`dot-mini ${framesReceived > 0 ? "ok" : ""}`} />
+          RFB · {status}
+        </span>
+        <span
+          className={`rfb-mode-pill ${interactive ? "unlocked" : "locked"}`}
+          data-testid="rfb-input-state"
+        >
+          {interactive ? "INPUT UNLOCKED · 人工输入已解锁" : "VIEW ONLY · 宿主只读锁定"}
+        </span>
       </div>
-      <canvas
-        ref={canvasRef}
-        width={dims.w}
-        height={dims.h}
-        tabIndex={0}
-        className={interactive ? "rfb-canvas interactive" : "rfb-canvas readonly"}
-        onMouseDown={(e) => {
-          e.currentTarget.focus();
-          sendPointer(e, 1);
-        }}
-        onMouseUp={(e) => sendPointer(e, 0)}
-        onMouseMove={(e) => sendPointer(e, e.buttons & 1)}
-        onKeyDown={(e) => handleKey(e, true)}
-        onKeyUp={(e) => handleKey(e, false)}
-      />
+      <div className={`rfb-stage ${interactive ? "interactive" : "readonly"}`}>
+        <canvas
+          ref={canvasRef}
+          width={dims.w}
+          height={dims.h}
+          tabIndex={0}
+          data-testid="rfb-canvas"
+          data-frames={framesReceived}
+          className={interactive ? "rfb-canvas interactive" : "rfb-canvas readonly"}
+          onMouseDown={(e) => {
+            e.currentTarget.focus();
+            sendPointer(e, 1);
+          }}
+          onMouseUp={(e) => sendPointer(e, 0)}
+          onMouseMove={(e) => sendPointer(e, e.buttons & 1)}
+          onKeyDown={(e) => handleKey(e, true)}
+          onKeyUp={(e) => handleKey(e, false)}
+        />
+      </div>
     </div>
   );
 };

@@ -1,3 +1,5 @@
+import crypto from "node:crypto";
+import path from "node:path";
 import { CDPClient, discoverPageTarget } from "./cdp-client.ts";
 import type { BrowserCellEndpoint, CDPProxyClient, SandboxdClient } from "./index.ts";
 import { AGENT_TOOLS, type ChatMessage, type LLMProvider, type LLMUsage } from "./llm.ts";
@@ -9,8 +11,65 @@ export interface TurnToolTrace {
   result: string;
 }
 
+export interface TurnStep {
+  step_id: string;
+  tool: string;
+  label: string;
+  args: Record<string, unknown>;
+  ok: boolean;
+  summary: string;
+  result: string;
+  duration_ms: number;
+}
+
+export interface TurnArtifact {
+  kind: "file" | "space";
+  path: string;
+  name: string;
+  preview_url?: string;
+}
+
+export type TurnContentBlock =
+  | { type: "markdown"; text: string }
+  | { type: "tool_timeline"; steps: TurnStep[] }
+  | { type: "artifact"; artifact: TurnArtifact }
+  | { type: "space"; artifact: TurnArtifact }
+  | { type: "takeover"; reason: string; status: "PENDING" | "COMPLETED" };
+
+export interface StructuredTurn {
+  id: string;
+  thread_id: string;
+  user_id: string;
+  user_prompt: string;
+  attachments: string[];
+  steps: TurnStep[];
+  reply: string;
+  artifacts: TurnArtifact[];
+  blocks: TurnContentBlock[];
+  takeover_requested: boolean;
+  takeover_reason?: string;
+  provider: string;
+  model: string;
+  api_mode?: string;
+  created_at: string;
+  completed_at: string;
+  aborted?: boolean;
+}
+
+export interface ThreadSummary {
+  id: string;
+  user_id: string;
+  title: string;
+  is_main: boolean;
+  created_at: string;
+  updated_at: string;
+  message_count: number;
+}
+
 export interface AgentTurnResult {
   user_id: string;
+  thread_id: string;
+  turn_id: string;
   reply: string;
   provider: string;
   model: string;
@@ -18,10 +77,35 @@ export interface AgentTurnResult {
   response_ids: string[];
   usage: LLMUsage;
   tool_traces: TurnToolTrace[];
+  steps: TurnStep[];
+  artifacts: TurnArtifact[];
+  blocks: TurnContentBlock[];
   takeover_requested: boolean;
   takeover_reason?: string;
   spaces_created: string[];
+  aborted?: boolean;
+  turn: StructuredTurn;
 }
+
+export type TurnStreamEvent =
+  | { event: "status"; data: { message: string } }
+  | { event: "tool_start"; data: { step_id: string; tool: string; label: string; args: Record<string, unknown> } }
+  | {
+      event: "tool_end";
+      data: {
+        step_id: string;
+        tool: string;
+        label: string;
+        ok: boolean;
+        summary: string;
+        result: string;
+        duration_ms: number;
+      };
+    }
+  | { event: "artifact"; data: TurnArtifact }
+  | { event: "takeover_required"; data: { reason: string } }
+  | { event: "done"; data: { turn: StructuredTurn } }
+  | { event: "error"; data: { error: string } };
 
 export interface HarnessTelemetry {
   llm_provider: string;
@@ -58,8 +142,133 @@ export interface HandbackResult {
   observation: string;
 }
 
+interface ThreadState {
+  id: string;
+  user_id: string;
+  title: string;
+  is_main: boolean;
+  created_at: string;
+  updated_at: string;
+  history: ChatMessage[];
+  turns: StructuredTurn[];
+}
+
+export function describeToolStep(toolName: string, args: Record<string, unknown>): string {
+  switch (toolName) {
+    case "read_file": {
+      const p = String(args.path ?? "");
+      return `读取文件 ${path.posix.basename(p) || p}`;
+    }
+    case "write_file": {
+      const p = String(args.path ?? "");
+      return `写入文件 ${path.posix.basename(p) || p}`;
+    }
+    case "list_files": {
+      const p = String(args.path ?? "/home/agent/workspace");
+      return `浏览目录 ${p}`;
+    }
+    case "shell_exec": {
+      const cmd = String(args.cmd ?? "").trim();
+      const short = cmd.length > 42 ? `${cmd.slice(0, 42)}…` : cmd;
+      return `在云电脑执行命令：${short}`;
+    }
+    case "create_space_preview": {
+      const n = String(args.name ?? "space");
+      return `发布交互式空间 ${n.endsWith(".html") ? n : `${n}.html`}`;
+    }
+    case "browser_navigate": {
+      const u = String(args.url ?? "");
+      return `打开云端浏览器：${u}`;
+    }
+    case "browser_snapshot":
+      return "检查浏览器页面状态";
+    case "browser_click":
+      return `点击页面元素 ${String(args.selector ?? "")}`;
+    case "browser_type":
+      return `输入表单内容 ${String(args.selector ?? "")}`;
+    case "request_human_takeover":
+      return "请求人工接管浏览器认证";
+    case "schedule_task":
+      return `注册 7×24 定时任务 ${String(args.name ?? "")}`;
+    default:
+      return `调用工具 ${toolName}`;
+  }
+}
+
+function summarizeToolResult(toolName: string, resultStr: string): { ok: boolean; summary: string } {
+  try {
+    const parsed = JSON.parse(resultStr) as Record<string, unknown>;
+    if (typeof parsed.error === "string" && parsed.error) {
+      return { ok: false, summary: parsed.error.slice(0, 140) };
+    }
+    switch (toolName) {
+      case "read_file": {
+        const content = String(parsed.content ?? "");
+        return { ok: true, summary: `已读取 ${content.length} 字节` };
+      }
+      case "write_file":
+        return { ok: true, summary: `已写入 ${String(parsed.written ?? 0)} 字节` };
+      case "list_files": {
+        const entries = Array.isArray(parsed.entries) ? parsed.entries.length : 0;
+        return { ok: true, summary: `共 ${entries} 项` };
+      }
+      case "shell_exec": {
+        const rc = Number(parsed.exit_code ?? 0);
+        const out = String(parsed.stdout ?? "").trim().replace(/\s+/g, " ");
+        return {
+          ok: rc === 0,
+          summary: out ? `exit=${rc} · ${out.slice(0, 90)}` : `exit=${rc}`,
+        };
+      }
+      case "create_space_preview":
+        return { ok: true, summary: `已发布 ${String(parsed.preview_url ?? parsed.file ?? "")}` };
+      case "browser_navigate":
+        return { ok: true, summary: `已加载 ${String(parsed.navigated ?? "")}` };
+      case "browser_snapshot":
+        return {
+          ok: true,
+          summary: `${String(parsed.title ?? "页面")} (AX ${String(parsed.axNodeCount ?? 0)} nodes)`,
+        };
+      case "request_human_takeover":
+        return { ok: true, summary: `已切换至 HUMAN_TAKEOVER：${String(parsed.reason ?? "")}` };
+      default:
+        return { ok: true, summary: resultStr.slice(0, 100) };
+    }
+  } catch {
+    return { ok: true, summary: resultStr.slice(0, 100) };
+  }
+}
+
+function buildContentBlocks(
+  steps: TurnStep[],
+  reply: string,
+  artifacts: TurnArtifact[],
+  takeoverRequested: boolean,
+  takeoverReason?: string,
+): TurnContentBlock[] {
+  const blocks: TurnContentBlock[] = [];
+  if (steps.length > 0) {
+    blocks.push({ type: "tool_timeline", steps });
+  }
+  if (reply.trim()) {
+    blocks.push({ type: "markdown", text: reply });
+  }
+  if (takeoverRequested) {
+    blocks.push({
+      type: "takeover",
+      reason: takeoverReason || "需要人工完成登录/MFA验证",
+      status: "PENDING",
+    });
+  }
+  for (const art of artifacts) {
+    blocks.push(art.kind === "space" ? { type: "space", artifact: art } : { type: "artifact", artifact: art });
+  }
+  return blocks;
+}
+
 export class AgentHarness {
-  private histories = new Map<string, ChatMessage[]>();
+  private threadsByUser = new Map<string, Map<string, ThreadState>>();
+  private lastTakeoverThread = new Map<string, string>();
   private browserEndpoints = new Map<string, BrowserCellEndpoint>();
   private cdpClients = new Map<string, CDPClient>();
   private initializedWorkspaces = new Set<string>();
@@ -72,8 +281,105 @@ export class AgentHarness {
     private readonly scheduler?: ExternalScheduler,
   ) {}
 
-  getHistory(userId: string): ChatMessage[] {
-    return this.histories.get(userId) ?? [];
+  private ensureUserThreads(userId: string): Map<string, ThreadState> {
+    let map = this.threadsByUser.get(userId);
+    if (!map) {
+      map = new Map<string, ThreadState>();
+      const now = new Date().toISOString();
+      map.set("main", {
+        id: "main",
+        user_id: userId,
+        title: "主聊天",
+        is_main: true,
+        created_at: now,
+        updated_at: now,
+        history: [{ role: "system", content: AGENT_SYSTEM_PROMPT }],
+        turns: [],
+      });
+      this.threadsByUser.set(userId, map);
+    }
+    return map;
+  }
+
+  private getOrCreateThread(userId: string, threadId: string): ThreadState {
+    const map = this.ensureUserThreads(userId);
+    const id = threadId || "main";
+    let t = map.get(id);
+    if (!t) {
+      const now = new Date().toISOString();
+      t = {
+        id,
+        user_id: userId,
+        title: id === "main" ? "主聊天" : `支线对话`,
+        is_main: id === "main",
+        created_at: now,
+        updated_at: now,
+        history: [{ role: "system", content: AGENT_SYSTEM_PROMPT }],
+        turns: [],
+      };
+      map.set(id, t);
+    }
+    return t;
+  }
+
+  private toThreadSummary(t: ThreadState): ThreadSummary {
+    return {
+      id: t.id,
+      user_id: t.user_id,
+      title: t.title,
+      is_main: t.is_main,
+      created_at: t.created_at,
+      updated_at: t.updated_at,
+      message_count: t.turns.length,
+    };
+  }
+
+  listThreads(userId: string): ThreadSummary[] {
+    const map = this.ensureUserThreads(userId);
+    const all = [...map.values()];
+    all.sort((a, b) => {
+      if (a.is_main && !b.is_main) return -1;
+      if (!a.is_main && b.is_main) return 1;
+      return b.updated_at.localeCompare(a.updated_at);
+    });
+    return all.map((t) => this.toThreadSummary(t));
+  }
+
+  createThread(userId: string, title?: string): ThreadSummary {
+    const map = this.ensureUserThreads(userId);
+    const sideCount = [...map.values()].filter((t) => !t.is_main).length + 1;
+    const id = `side_${crypto.randomBytes(4).toString("hex")}`;
+    const now = new Date().toISOString();
+    const rec: ThreadState = {
+      id,
+      user_id: userId,
+      title: title?.trim() || `支线对话 #${sideCount}`,
+      is_main: false,
+      created_at: now,
+      updated_at: now,
+      history: [{ role: "system", content: AGENT_SYSTEM_PROMPT }],
+      turns: [],
+    };
+    map.set(id, rec);
+    return this.toThreadSummary(rec);
+  }
+
+  deleteThread(userId: string, threadId: string): boolean {
+    if (threadId === "main") return false;
+    const map = this.ensureUserThreads(userId);
+    return map.delete(threadId);
+  }
+
+  getThreadSummary(userId: string, threadId = "main"): ThreadSummary {
+    return this.toThreadSummary(this.getOrCreateThread(userId, threadId));
+  }
+
+  getThreadTurns(userId: string, threadId = "main"): StructuredTurn[] {
+    return this.getOrCreateThread(userId, threadId).turns;
+  }
+
+  getHistory(userId: string, threadId = "main"): ChatMessage[] {
+    return this.getOrCreateThread(userId, threadId).history;
   }
 
   getTelemetry(userId: string): HarnessTelemetry {
@@ -120,13 +426,28 @@ export class AgentHarness {
     return this.browserEndpoints.get(userId);
   }
 
-  async ensureWorkspaceBootstrapped(userId: string): Promise<void> {
-    if (this.initializedWorkspaces.has(userId)) return;
+  async ensureWorkspaceBootstrapped(userId: string, onStatus?: (msg: string) => void): Promise<void> {
+    let needsCreate = false;
+    let needsResume = false;
     try {
-      await this.sandboxd.getSandbox(userId);
+      const info = await this.sandboxd.getSandbox(userId);
+      if (info.state !== "RUNNING") {
+        needsResume = true;
+      }
     } catch {
-      await this.sandboxd.createSandbox({ sandbox_id: userId, user_id: userId, vcpus: 2, memory_mib: 1024 });
+      needsCreate = true;
     }
+
+    if (needsCreate) {
+      onStatus?.("正在启动专属云电脑…");
+      await this.sandboxd.createSandbox({ sandbox_id: userId, user_id: userId, vcpus: 2, memory_mib: 1024 });
+    } else if (needsResume) {
+      onStatus?.("正在唤醒云电脑…");
+      await this.sandboxd.resumeSandbox(userId);
+    }
+
+    if (this.initializedWorkspaces.has(userId)) return;
+
     const soulCheck = await this.sandboxd.exec(userId, {
       shell: true,
       cmd: "test -f /home/agent/SOUL.md && echo OK || echo MISSING",
@@ -155,7 +476,6 @@ export class AgentHarness {
     if (this.cdpProxy) {
       await this.cdpProxy.setUpstream(ep.cdp_bridge_addr, ep.vnc_bridge_addr);
     }
-    // Reconnect CDP client cleanly through host cdp-proxy
     const prev = this.cdpClients.get(userId);
     if (prev) {
       await prev.close();
@@ -183,11 +503,13 @@ export class AgentHarness {
     return client;
   }
 
-  async requestTakeover(userId: string, reason: string): Promise<{ mode: string; reason: string }> {
+  async requestTakeover(userId: string, reason: string, threadId?: string): Promise<{ mode: string; reason: string }> {
     if (!this.cdpProxy) {
       throw new Error("cdp-proxy not configured");
     }
-    // AGENT_ACTIVE -> PAUSING_AGENT -> HUMAN_TAKEOVER
+    if (threadId) {
+      this.lastTakeoverThread.set(userId, threadId);
+    }
     await this.cdpProxy.setMode("PAUSING_AGENT");
     await new Promise((r) => setTimeout(r, 150));
     await this.cdpProxy.setMode("HUMAN_TAKEOVER");
@@ -201,15 +523,13 @@ export class AgentHarness {
    * -> prune stale failed pre-takeover retries -> inject HUMAN_TAKEOVER_COMPLETED
    * -> AGENT_ACTIVE.
    */
-  async handbackToAgent(userId: string): Promise<HandbackResult> {
+  async handbackToAgent(userId: string, threadId?: string): Promise<HandbackResult> {
     if (!this.cdpProxy) {
       throw new Error("cdp-proxy not configured");
     }
-    // 1. Transition HUMAN_TAKEOVER -> SYNCING_STATE (triggers host RFB modifier keyUp + pointer release)
     await this.cdpProxy.setMode("SYNCING_STATE");
     const stateDuringSync = await this.cdpProxy.getState();
 
-    // 2. Reconcile active tab from Chromium /json/list via cdp-proxy
     const target = await discoverPageTarget(this.cdpProxy.baseUrl);
     const oldClient = this.cdpClients.get(userId);
     if (oldClient) {
@@ -217,20 +537,19 @@ export class AgentHarness {
       this.cdpClients.delete(userId);
     }
 
-    // 3. Switch back to AGENT_ACTIVE so CDP Runtime.evaluate & Page.captureScreenshot succeed
     await this.cdpProxy.setMode("AGENT_ACTIVE");
 
     const client = new CDPClient(target.webSocketDebuggerUrl!);
     await client.connect();
     this.cdpClients.set(userId, client);
 
-    // 4. Wait for page stabilization & capture fresh AXTree + screenshot
     await client.waitForLoad(4000);
     const snap = await client.getPageSnapshot();
     const shotB64 = await client.screenshotBase64();
 
-    // 5. Prune stale pre-takeover failed retries (CONTROL_OWNED_BY_HUMAN) cleanly while preserving call/output pairing
-    const hist = this.histories.get(userId) ?? [];
+    const targetThreadId = threadId ?? this.lastTakeoverThread.get(userId) ?? "main";
+    const thread = this.getOrCreateThread(userId, targetThreadId);
+    const hist = thread.history;
     const beforeLen = hist.length;
     const prunedCallIds = new Set<string>();
     for (const m of hist) {
@@ -263,7 +582,17 @@ export class AgentHarness {
     const prunedCount = beforeLen - pruned.length;
     const observation = `HUMAN_TAKEOVER_COMPLETED url=${snap.url} title="${snap.title}" ax_nodes=${snap.axNodeCount}`;
     pruned.push({ role: "system", content: observation });
-    this.histories.set(userId, pruned);
+    thread.history = pruned;
+
+    // Mark any prior pending takeover block in this thread as completed
+    for (const t of thread.turns) {
+      for (const b of t.blocks) {
+        if (b.type === "takeover" && b.status === "PENDING") {
+          b.status = "COMPLETED";
+        }
+      }
+    }
+    thread.updated_at = new Date().toISOString();
 
     return {
       mode: "AGENT_ACTIVE",
@@ -278,25 +607,49 @@ export class AgentHarness {
   }
 
   async runTurn(userId: string, prompt: string, maxSteps = 12): Promise<AgentTurnResult> {
-    await this.ensureWorkspaceBootstrapped(userId);
+    return this.runTurnInThread(userId, "main", prompt, { maxSteps });
+  }
 
-    let history = this.histories.get(userId);
-    if (!history) {
-      history = [
-        {
-          role: "system",
-          content: AGENT_SYSTEM_PROMPT,
-        },
-      ];
-      this.histories.set(userId, history);
+  async runTurnInThread(
+    userId: string,
+    threadId: string,
+    prompt: string,
+    opts?: {
+      attachments?: string[];
+      maxSteps?: number;
+      signal?: AbortSignal;
+      onEvent?: (evt: TurnStreamEvent) => void;
+    },
+  ): Promise<AgentTurnResult> {
+    const maxSteps = opts?.maxSteps ?? 12;
+    const attachments = opts?.attachments ?? [];
+    const emit = (evt: TurnStreamEvent) => opts?.onEvent?.(evt);
+    const createdAt = new Date().toISOString();
+
+    await this.ensureWorkspaceBootstrapped(userId, (msg) => emit({ event: "status", data: { message: msg } }));
+
+    const thread = this.getOrCreateThread(userId, threadId);
+    const history = thread.history;
+    const promptWithAttachments =
+      attachments.length > 0 && !prompt.includes(attachments[0])
+        ? `${prompt}\n\n[已上传工作区文件: ${attachments.map((a) => `/home/agent/workspace/${a}`).join(", ")}]`
+        : prompt;
+    history.push({ role: "user", content: promptWithAttachments });
+
+    // Auto-title Side Chat on first user message if it still has a generic default title
+    if (!thread.is_main && thread.turns.length === 0 && /^支线对话/.test(thread.title) && prompt.trim()) {
+      const clean = prompt.trim().replace(/\s+/g, " ");
+      thread.title = clean.length > 20 ? `${clean.slice(0, 20)}…` : clean;
     }
-    history.push({ role: "user", content: prompt });
 
     const telemetry = this.getOrCreateTelemetry(userId);
     telemetry.turns_executed += 1;
     const turnNumber = telemetry.turns_executed;
 
     const traces: TurnToolTrace[] = [];
+    const steps: TurnStep[] = [];
+    const artifacts: TurnArtifact[] = [];
+    const seenArtifacts = new Set<string>();
     const spacesCreated: string[] = [];
     const responseIds: string[] = [];
     const turnUsage: LLMUsage = { input_tokens: 0, output_tokens: 0, total_tokens: 0 };
@@ -304,9 +657,36 @@ export class AgentHarness {
     let takeoverRequested = false;
     let takeoverReason: string | undefined;
     let finalReply = "";
+    let aborted = false;
+
+    const recordArtifact = (art: TurnArtifact) => {
+      const key = `${art.kind}:${art.path}`;
+      if (seenArtifacts.has(key)) return;
+      seenArtifacts.add(key);
+      artifacts.push(art);
+      emit({ event: "artifact", data: art });
+    };
 
     for (let i = 0; i < maxSteps; i++) {
-      const resp = await this.llm.complete(history, AGENT_TOOLS);
+      if (opts?.signal?.aborted) {
+        aborted = true;
+        finalReply = finalReply || "已停止当前生成任务。";
+        break;
+      }
+
+      emit({ event: "status", data: { message: "正在思考…" } });
+      let resp;
+      try {
+        resp = await this.llm.complete(history, AGENT_TOOLS, { signal: opts?.signal });
+      } catch (err) {
+        if (opts?.signal?.aborted) {
+          aborted = true;
+          finalReply = finalReply || "已停止当前生成任务。";
+          break;
+        }
+        throw err;
+      }
+
       if (resp.api_mode) {
         apiMode = resp.api_mode;
         telemetry.llm_api_mode = resp.api_mode;
@@ -343,24 +723,104 @@ export class AgentHarness {
       });
 
       for (const tc of resp.tool_calls) {
-        const resultStr = await this.executeTool(userId, tc.name, tc.arguments, spacesCreated, (reason) => {
-          takeoverRequested = true;
-          takeoverReason = reason;
-        });
+        if (opts?.signal?.aborted) {
+          aborted = true;
+          break;
+        }
+        const stepId = `step_${steps.length + 1}_${crypto.randomBytes(3).toString("hex")}`;
+        const label = describeToolStep(tc.name, tc.arguments);
+        emit({ event: "tool_start", data: { step_id: stepId, tool: tc.name, label, args: tc.arguments } });
+
+        const stepStart = Date.now();
+        const resultStr = await this.executeTool(
+          userId,
+          thread.id,
+          tc.name,
+          tc.arguments,
+          spacesCreated,
+          recordArtifact,
+          (reason) => {
+            takeoverRequested = true;
+            takeoverReason = reason;
+            emit({ event: "takeover_required", data: { reason } });
+          },
+        );
+        const durationMs = Date.now() - stepStart;
+        const { ok, summary } = summarizeToolResult(tc.name, resultStr);
+
+        const stepObj: TurnStep = {
+          step_id: stepId,
+          tool: tc.name,
+          label,
+          args: tc.arguments,
+          ok,
+          summary,
+          result: resultStr,
+          duration_ms: durationMs,
+        };
+        steps.push(stepObj);
         traces.push({ tool: tc.name, args: tc.arguments, result: resultStr });
         telemetry.tool_calls_executed.push({ turn: turnNumber, tool: tc.name, args: tc.arguments });
         history.push({ role: "tool", tool_call_id: tc.id, name: tc.name, content: resultStr });
+
+        emit({
+          event: "tool_end",
+          data: {
+            step_id: stepId,
+            tool: tc.name,
+            label,
+            ok,
+            summary,
+            result: resultStr,
+            duration_ms: durationMs,
+          },
+        });
+      }
+
+      if (aborted) {
+        finalReply = finalReply || "已停止当前生成任务。";
+        break;
       }
 
       if (takeoverRequested) {
-        finalReply = `Paused for human takeover: ${takeoverReason}`;
+        finalReply = `已暂停浏览器自动操作，等待你完成人工接管：${takeoverReason}`;
         history.push({ role: "assistant", content: finalReply });
         break;
       }
     }
 
+    const completedAt = new Date().toISOString();
+    const turnId = `turn_${crypto.randomBytes(5).toString("hex")}`;
+    const blocks = buildContentBlocks(steps, finalReply, artifacts, takeoverRequested, takeoverReason);
+    const structuredTurn: StructuredTurn = {
+      id: turnId,
+      thread_id: thread.id,
+      user_id: userId,
+      user_prompt: prompt,
+      attachments,
+      steps,
+      reply: finalReply,
+      artifacts,
+      blocks,
+      takeover_requested: takeoverRequested,
+      takeover_reason: takeoverReason,
+      provider: this.llm.name,
+      model: this.llm.model,
+      api_mode: apiMode,
+      created_at: createdAt,
+      completed_at: completedAt,
+      ...(aborted ? { aborted: true } : {}),
+    };
+
+    thread.turns.push(structuredTurn);
+    thread.updated_at = completedAt;
+
+    emit({ event: "done", data: { turn: structuredTurn } });
+
     return {
       user_id: userId,
+      thread_id: thread.id,
+      turn_id: turnId,
       reply: finalReply,
       provider: this.llm.name,
       model: this.llm.model,
@@ -368,17 +828,24 @@ export class AgentHarness {
       response_ids: responseIds,
       usage: turnUsage,
       tool_traces: traces,
+      steps,
+      artifacts,
+      blocks,
       takeover_requested: takeoverRequested,
       takeover_reason: takeoverReason,
       spaces_created: spacesCreated,
+      aborted,
+      turn: structuredTurn,
     };
   }
 
   private async executeTool(
     userId: string,
+    threadId: string,
     toolName: string,
     args: Record<string, unknown>,
     spacesCreated: string[],
+    recordArtifact: (art: TurnArtifact) => void,
     onTakeover: (reason: string) => void,
   ): Promise<string> {
     try {
@@ -396,8 +863,13 @@ export class AgentHarness {
           return JSON.stringify({ path: args.path, content });
         }
         case "write_file": {
-          const r = await this.sandboxd.writeFile(userId, String(args.path ?? ""), String(args.content ?? ""));
-          return JSON.stringify({ path: args.path, written: r.written });
+          const fp = String(args.path ?? "");
+          const r = await this.sandboxd.writeFile(userId, fp, String(args.content ?? ""));
+          if (fp.startsWith("/home/agent/workspace/")) {
+            const name = path.posix.basename(fp);
+            recordArtifact({ kind: "file", path: fp, name });
+          }
+          return JSON.stringify({ path: fp, written: r.written });
         }
         case "list_files": {
           const r = await this.sandboxd.listDir(userId, String(args.path ?? "/home/agent/workspace"));
@@ -409,7 +881,9 @@ export class AgentHarness {
           const fullPath = `/home/agent/spaces/${fileName}`;
           await this.sandboxd.writeFile(userId, fullPath, String(args.html ?? ""));
           spacesCreated.push(fileName);
-          return JSON.stringify({ ok: true, file: fullPath, preview_url: `/spaces/${userId}/${fileName}` });
+          const previewUrl = `/spaces/${encodeURIComponent(userId)}/${encodeURIComponent(fileName)}`;
+          recordArtifact({ kind: "space", path: fullPath, name: fileName, preview_url: previewUrl });
+          return JSON.stringify({ ok: true, file: fullPath, preview_url: previewUrl });
         }
         case "browser_navigate": {
           const cdp = await this.getOrConnectCDP(userId);
@@ -442,7 +916,7 @@ export class AgentHarness {
         }
         case "request_human_takeover": {
           const reason = String(args.reason ?? "Human input required");
-          await this.requestTakeover(userId, reason);
+          await this.requestTakeover(userId, reason, threadId);
           onTakeover(reason);
           return JSON.stringify({ status: "HUMAN_TAKEOVER", reason });
         }

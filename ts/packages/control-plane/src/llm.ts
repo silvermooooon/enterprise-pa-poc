@@ -43,7 +43,7 @@ export interface LLMProvider {
   readonly name: string;
   readonly model: string;
   readonly apiMode?: "responses" | "chat" | "mock";
-  complete(messages: ChatMessage[], tools: ToolDef[]): Promise<LLMResponse>;
+  complete(messages: ChatMessage[], tools: ToolDef[], opts?: { signal?: AbortSignal }): Promise<LLMResponse>;
 }
 
 export const AGENT_TOOLS: ToolDef[] = [
@@ -173,7 +173,10 @@ export class MockLLMProvider implements LLMProvider {
   public readonly model = "mock-react-v1";
   public readonly apiMode = "mock" as const;
 
-  async complete(messages: ChatMessage[], _tools: ToolDef[]): Promise<LLMResponse> {
+  async complete(messages: ChatMessage[], _tools: ToolDef[], opts?: { signal?: AbortSignal }): Promise<LLMResponse> {
+    if (opts?.signal?.aborted) {
+      throw new Error("Request aborted");
+    }
     const lastUser = [...messages].reverse().find((m) => m.role === "user")?.content ?? "";
     // Count how many tool calls have already executed in THIS turn (since the last user message)
     const lastUserIdx = messages.map((m) => m.role).lastIndexOf("user");
@@ -186,8 +189,11 @@ export class MockLLMProvider implements LLMProvider {
       arguments: args,
     });
 
-    // Pattern 1: Data analysis + script + Markdown report + HTML Space preview (verify_05 turn 1)
-    if (/analy[sz]|report|csv|sales|html.*preview|space/i.test(lastUser) && !/edit|append|update.*report|second/i.test(lastUser)) {
+    // Pattern 1: Data analysis + script + Markdown report + HTML Space preview (verify_05 turn 1 & UX Case 1)
+    if (
+      /analy[sz]|sales\.json|html.*preview|\bspace\b|分析.*销售|销售数据|空间看板/i.test(lastUser) &&
+      !/edit|append|update.*report|second/i.test(lastUser)
+    ) {
       if (step === 0) {
         return {
           provider: this.name,
@@ -202,7 +208,7 @@ export class MockLLMProvider implements LLMProvider {
           'const rows = JSON.parse(fs.readFileSync("/home/agent/workspace/sales.json", "utf8"));',
           'const total = rows.reduce((s, r) => s + Number(r.revenue || 0), 0);',
           'const top = rows.slice().sort((a, b) => b.revenue - a.revenue)[0];',
-          'const summary = { count: rows.length, total_revenue: total, top_region: top?.region || "N/A", top_revenue: top?.revenue || 0 };',
+          'const summary = { count: rows.length, total_revenue: total, top_region: top?.region || "N/A", top_revenue: top?.revenue || 0, rows };',
           'fs.writeFileSync("/home/agent/workspace/analysis_summary.json", JSON.stringify(summary, null, 2));',
           'console.log(JSON.stringify(summary));',
         ].join("\n");
@@ -221,18 +227,30 @@ export class MockLLMProvider implements LLMProvider {
           tool_calls: [mkCall("shell_exec", { cmd: "node /home/agent/workspace/analyze.js" })],
         };
       }
+      let summary: { count: number; total_revenue: number; top_region: string; top_revenue: number; rows?: Array<{ region: string; revenue: number }> } = {
+        count: 0,
+        total_revenue: 0,
+        top_region: "N/A",
+        top_revenue: 0,
+      };
+      try {
+        const parsed = JSON.parse(toolResults[2]?.content ?? "{}") as { stdout?: string };
+        summary = JSON.parse((parsed.stdout ?? "{}").trim());
+      } catch {}
+
       if (step === 3) {
-        let summary = { count: 0, total_revenue: 0, top_region: "N/A", top_revenue: 0 };
-        try {
-          const parsed = JSON.parse(toolResults[2].content) as { stdout?: string };
-          summary = JSON.parse((parsed.stdout ?? "{}").trim());
-        } catch {}
+        const tableRows = (summary.rows ?? [])
+          .map((r) => `| ${r.region} | $${Number(r.revenue).toLocaleString("en-US")} | ${summary.total_revenue > 0 ? ((Number(r.revenue) / summary.total_revenue) * 100).toFixed(1) : "0.0"}% |`)
+          .join("\n");
         const md = [
           "# Quarterly Sales Report",
           "",
           `- Records analyzed: **${summary.count}**`,
-          `- Total revenue: **$${summary.total_revenue}**`,
-          `- Top region: **${summary.top_region}** ($${summary.top_revenue})`,
+          `- Total revenue: **$${summary.total_revenue.toLocaleString("en-US")}**`,
+          `- Top region: **${summary.top_region}** ($${summary.top_revenue.toLocaleString("en-US")})`,
+          ...(tableRows
+            ? ["", "## Regional Breakdown", "", "| Region | Revenue | Share |", "| --- | ---: | ---: |", tableRows]
+            : []),
           "",
         ].join("\n");
         return {
@@ -243,12 +261,20 @@ export class MockLLMProvider implements LLMProvider {
         };
       }
       if (step === 4) {
+        const rowsHtml = (summary.rows ?? [])
+          .map((r) => {
+            const pct = summary.total_revenue > 0 ? Math.round((Number(r.revenue) / summary.total_revenue) * 100) : 0;
+            return `<div class="bar-row"><div class="bar-label"><span>${r.region}</span><strong>$${Number(r.revenue).toLocaleString("en-US")} (${pct}%)</strong></div><div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div></div>`;
+          })
+          .join("");
         const html = [
           "<!doctype html><html><head><meta charset='utf-8'><title>Sales Space</title>",
-          "<style>body{font-family:system-ui;background:#0f172a;color:#e2e8f0;padding:32px}.card{background:#1e293b;border-radius:12px;padding:24px;max-width:640px}</style>",
-          "</head><body><div class='card'><h1>Quarterly Sales Space</h1>",
-          "<p>Generated inside isolated microVM workspace.</p>",
-          "<p id='report-status'>ANALYSIS_COMPLETE</p></div></body></html>",
+          "<style>*{box-sizing:border-box}body{margin:0;font-family:-apple-system,BlinkMacSystemFont,'SF Pro Display',system-ui,sans-serif;background:#f7f8fa;color:#181819;padding:24px}.wrap{max-width:640px;margin:0 auto}.card{background:#ffffff;border:1px solid #e9eaeb;border-radius:16px;padding:24px;box-shadow:0 4px 18px rgba(15,23,42,.05)}h1{margin:0 0 6px;font-size:20px;font-weight:700}.sub{margin:0 0 18px;color:#5c6066;font-size:13px}.kpis{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-bottom:20px}.kpi{background:#f3f4f5;border-radius:12px;padding:12px 14px}.kpi .k{font-size:11px;color:#5c6066;margin-bottom:4px}.kpi .v{font-size:18px;font-weight:700;color:#0074e8}.bar-row{margin-bottom:12px}.bar-label{display:flex;justify-content:space-between;font-size:13px;margin-bottom:5px}.bar-track{height:8px;background:#e9eaeb;border-radius:999px;overflow:hidden}.bar-fill{height:100%;background:linear-gradient(90deg,#0074e8,#4b93ff);border-radius:999px}.badge{display:inline-block;margin-top:12px;padding:4px 10px;border-radius:999px;background:#e6f4ea;color:#137333;font-size:11px;font-weight:600}</style>",
+          "</head><body><div class='wrap'><div class='card'><h1>Quarterly Sales Space</h1>",
+          "<p class='sub'>Generated inside hardware-isolated microVM workspace.</p>",
+          `<div class='kpis'><div class='kpi'><div class='k'>Total Revenue</div><div class='v'>$${summary.total_revenue.toLocaleString("en-US")}</div></div><div class='kpi'><div class='k'>Top Region</div><div class='v'>${summary.top_region}</div></div><div class='kpi'><div class='k'>Regions</div><div class='v'>${summary.count}</div></div></div>`,
+          rowsHtml,
+          "<p id='report-status' class='badge'>ANALYSIS_COMPLETE</p></div></div></body></html>",
         ].join("");
         return {
           provider: this.name,
@@ -260,13 +286,28 @@ export class MockLLMProvider implements LLMProvider {
       return {
         provider: this.name,
         model: this.model,
-        content: "Completed analysis: wrote /home/agent/workspace/analyze.js, /home/agent/workspace/report.md, and published Space preview sales-dashboard.html.",
+        content: [
+          "### 季度销售分析已完成",
+          "",
+          "已在你的专属安全云电脑中运行 `analyze.js` 并生成分析报告与交互式空间看板：",
+          "",
+          `| 指标 | 数值 |`,
+          `| --- | --- |`,
+          `| 分析区域数 | **${summary.count}** |`,
+          `| 季度总营收 | **$${summary.total_revenue.toLocaleString("en-US")}** |`,
+          `| 领先大区 | **${summary.top_region}** ($${summary.top_revenue.toLocaleString("en-US")}) |`,
+          "",
+          "生成的文件与空间：",
+          "- 分析脚本：`/home/agent/workspace/analyze.js`",
+          "- Markdown 报告：`/home/agent/workspace/report.md`",
+          "- 交互空间：`sales-dashboard.html`（点击下方卡片即可在右侧工作台预览）",
+        ].join("\n"),
         tool_calls: [],
       };
     }
 
-    // Pattern 3: Background 7x24 Cron wake task (verify_05 cron wake) — check before generic "append" edit
-    if (/cron|background|scheduled|heartbeat/i.test(lastUser)) {
+    // Pattern 3: Background 7x24 Cron wake task (verify_05 cron wake & UX Case 5)
+    if (/cron|background|scheduled|heartbeat|定时|巡检|心跳/i.test(lastUser)) {
       if (step === 0) {
         return {
           provider: this.name,
@@ -279,10 +320,17 @@ export class MockLLMProvider implements LLMProvider {
           ],
         };
       }
+      let line = "OK";
+      try {
+        const parsed = JSON.parse(toolResults[0]?.content ?? "{}") as { stdout?: string };
+        line = (parsed.stdout ?? "OK").trim();
+      } catch {
+        line = toolResults[0]?.content ?? "OK";
+      }
       return {
         provider: this.name,
         model: this.model,
-        content: `Background scheduled task completed: ${toolResults[0]?.content ?? "OK"}`,
+        content: `### 定时后台任务执行完成\n\n已在自动唤醒的云电脑中写入巡检日志：\n\n\`\`\`text\n${line}\n\`\`\``,
         tool_calls: [],
       };
     }
@@ -316,14 +364,14 @@ export class MockLLMProvider implements LLMProvider {
       return {
         provider: this.name,
         model: this.model,
-        content: "Updated /home/agent/workspace/report.md with Executive Note (TURN_2_VERIFIED_CONTINUITY).",
+        content: "Updated `/home/agent/workspace/report.md` with Executive Note (`TURN_2_VERIFIED_CONTINUITY`).",
         tool_calls: [],
       };
     }
 
-    // Pattern 4: Browser task with Login/MFA Human Takeover (verify_06)
+    // Pattern 4: Browser task with Login/MFA Human Takeover (verify_06 & UX Case 3)
     const urlMatch = /https?:\/\/[^\s"'<>]+/.exec(lastUser);
-    if (/browser|login|dashboard|takeover|mfa/i.test(lastUser)) {
+    if (/browser|login|dashboard|takeover|mfa|浏览器|登录|接管|内网后台/i.test(lastUser)) {
       const hasTakeoverCompleted = turnMessages.some(
         (m) => m.role === "tool" && m.content.includes("HUMAN_TAKEOVER_COMPLETED"),
       );
@@ -336,10 +384,30 @@ export class MockLLMProvider implements LLMProvider {
             tool_calls: [mkCall("browser_snapshot", {})],
           };
         }
+        let snapUrl = "";
+        let snapTitle = "Authenticated Dashboard";
+        let snapText = "";
+        try {
+          const parsed = JSON.parse(toolResults[0]?.content ?? "{}") as { url?: string; title?: string; text?: string };
+          snapUrl = parsed.url ?? "";
+          snapTitle = parsed.title ?? snapTitle;
+          snapText = parsed.text ?? "";
+        } catch {
+          snapText = toolResults[0]?.content ?? "";
+        }
         return {
           provider: this.name,
           model: this.model,
-          content: `Human takeover complete. Authenticated dashboard snapshot: ${toolResults[0]?.content ?? ""}`,
+          content: [
+            "### 人工接管已完成，已读取认证后后台数据",
+            "",
+            `- 当前页面：**${snapTitle}** (\`${snapUrl || "authenticated"}\`)`,
+            `- 提取内容：`,
+            "",
+            "```text",
+            snapText.trim(),
+            "```",
+          ].join("\n"),
           tool_calls: [],
         };
       }
@@ -351,7 +419,7 @@ export class MockLLMProvider implements LLMProvider {
           tool_calls: [mkCall("browser_navigate", { url: urlMatch[0] })],
         };
       }
-      if (step === 1) {
+      if (step === 1 || (step === 0 && !urlMatch)) {
         return {
           provider: this.name,
           model: this.model,
@@ -366,25 +434,58 @@ export class MockLLMProvider implements LLMProvider {
             provider: this.name,
             model: this.model,
             content: "Detected Login + MFA gate; requesting human takeover.",
-            tool_calls: [mkCall("request_human_takeover", { reason: "Login and MFA verification required" })],
+            tool_calls: [mkCall("request_human_takeover", { reason: "检测到企业 SSO 登录与 MFA 验证页面，需要你通过实时画面完成认证" })],
           };
         }
         return {
           provider: this.name,
           model: this.model,
-          content: `Browser page inspected: ${snap}`,
+          content: `已完成浏览器页面检查：\n\n\`\`\`json\n${snap.slice(0, 600)}\n\`\`\``,
           tool_calls: [],
         };
       }
       return {
         provider: this.name,
         model: this.model,
-        content: "Paused for human takeover on Login/MFA page. Waiting for handback.",
+        content: "已暂停 Agent 浏览器控制，等待你完成登录/MFA 后交还控制权。",
         tool_calls: [],
       };
     }
 
-    // Default interactive turn: run a quick workspace check
+    // Pattern 5: Read & summarize a specific workspace file (e.g., Side Chat reading report.md from shared Cloud VM!)
+    const filePathMatch = /(\/home\/agent\/[^\s"'<>，。；]+)/.exec(lastUser);
+    if (filePathMatch || /report\.md/i.test(lastUser)) {
+      const targetPath = filePathMatch ? filePathMatch[1] : "/home/agent/workspace/report.md";
+      if (step === 0) {
+        return {
+          provider: this.name,
+          model: this.model,
+          content: `Reading ${targetPath} from shared persistent workspace.`,
+          tool_calls: [mkCall("read_file", { path: targetPath })],
+        };
+      }
+      let content = "";
+      try {
+        const parsed = JSON.parse(toolResults[0]?.content ?? "{}") as { content?: string; error?: string };
+        content = parsed.content ?? parsed.error ?? "";
+      } catch {
+        content = toolResults[0]?.content ?? "";
+      }
+      return {
+        provider: this.name,
+        model: this.model,
+        content: [
+          `### 已从共享云电脑读取 \`${targetPath}\``,
+          "",
+          "虽然当前是独立的支线对话上下文，但底层共享同一台持久化安全云电脑工作区。文件内容如下：",
+          "",
+          content.trim() || "_(文件为空)_",
+        ].join("\n"),
+        tool_calls: [],
+      };
+    }
+
+    // Default interactive turn: run a quick workspace & VM environment check
     if (step === 0) {
       return {
         provider: this.name,
@@ -393,10 +494,23 @@ export class MockLLMProvider implements LLMProvider {
         tool_calls: [mkCall("shell_exec", { cmd: "hostname && uname -sr && ls -la /home/agent/workspace" })],
       };
     }
+    let outText = toolResults[0]?.content ?? "";
+    try {
+      const parsed = JSON.parse(outText) as { stdout?: string; stderr?: string };
+      outText = `${parsed.stdout ?? ""}${parsed.stderr ?? ""}`.trim();
+    } catch {}
     return {
       provider: this.name,
       model: this.model,
-      content: `Cloud computer ready. Output:\n${toolResults[0]?.content ?? ""}`,
+      content: [
+        "### 专属企业云电脑已就绪",
+        "",
+        "当前微虚拟机环境与工作区快照：",
+        "",
+        "```bash",
+        outText,
+        "```",
+      ].join("\n"),
       tool_calls: [],
     };
   }
@@ -464,17 +578,20 @@ export class OpenAICompatibleProvider implements LLMProvider {
     }
   }
 
-  async complete(messages: ChatMessage[], tools: ToolDef[]): Promise<LLMResponse> {
+  async complete(messages: ChatMessage[], tools: ToolDef[], opts?: { signal?: AbortSignal }): Promise<LLMResponse> {
     if (this.apiMode === "responses") {
-      return this.completeViaResponses(messages, tools);
+      return this.completeViaResponses(messages, tools, opts?.signal);
     }
-    return this.completeViaChat(messages, tools);
+    return this.completeViaChat(messages, tools, opts?.signal);
   }
 
-  private async fetchWithRetry(url: string, body: string, apiLabel: string): Promise<Response> {
+  private async fetchWithRetry(url: string, body: string, apiLabel: string, signal?: AbortSignal): Promise<Response> {
     const maxAttempts = 3;
     let lastErr: unknown;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (signal?.aborted) {
+        throw new Error("Request aborted");
+      }
       try {
         const res = await fetch(url, {
           method: "POST",
@@ -483,6 +600,7 @@ export class OpenAICompatibleProvider implements LLMProvider {
             Authorization: `Bearer ${this.apiKey}`,
           },
           body,
+          signal,
         });
         if (res.ok) return res;
         const retryableStatus = res.status === 429 || res.status >= 500;
@@ -505,7 +623,7 @@ export class OpenAICompatibleProvider implements LLMProvider {
     throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
   }
 
-  private async completeViaResponses(messages: ChatMessage[], tools: ToolDef[]): Promise<LLMResponse> {
+  private async completeViaResponses(messages: ChatMessage[], tools: ToolDef[], signal?: AbortSignal): Promise<LLMResponse> {
     // Collect all tool_call_ids that have a matching tool output so we never send orphaned calls/outputs.
     const availableToolOutputIds = new Set<string>();
     for (const m of messages) {
@@ -594,6 +712,7 @@ export class OpenAICompatibleProvider implements LLMProvider {
       `${this.baseUrl}/responses`,
       JSON.stringify(payload),
       "OpenAI Responses API",
+      signal,
     );
 
     const data = (await res.json()) as ResponsesApiPayload;
@@ -649,7 +768,7 @@ export class OpenAICompatibleProvider implements LLMProvider {
     };
   }
 
-  private async completeViaChat(messages: ChatMessage[], tools: ToolDef[]): Promise<LLMResponse> {
+  private async completeViaChat(messages: ChatMessage[], tools: ToolDef[], signal?: AbortSignal): Promise<LLMResponse> {
     const availableToolOutputIds = new Set<string>();
     for (const m of messages) {
       if (m.role === "tool" && m.tool_call_id) {
@@ -700,6 +819,7 @@ export class OpenAICompatibleProvider implements LLMProvider {
       `${this.baseUrl}/chat/completions`,
       JSON.stringify(payload),
       "OpenAI Chat API",
+      signal,
     );
     const data = (await res.json()) as {
       id?: string;

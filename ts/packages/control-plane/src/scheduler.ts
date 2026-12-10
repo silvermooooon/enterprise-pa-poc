@@ -38,6 +38,14 @@ export type ScheduledTaskExecutor = (userId: string, prompt: string, schedule: S
  * the VM, releases the Lease, and auto-suspends the VM back to SUSPENDED_WARM
  * after idle_suspend_ms when no active leases remain.
  */
+export type ScheduleEventCallback = (event: {
+  kind: "run_started" | "run_finished" | "auto_suspended";
+  user_id: string;
+  schedule_id: string;
+  schedule_name: string;
+  run: ScheduleRunLog;
+}) => void;
+
 export class ExternalScheduler {
   private schedules = new Map<string, ScheduleRecord>();
   private tickTimer: NodeJS.Timeout | null = null;
@@ -49,6 +57,7 @@ export class ExternalScheduler {
     private readonly executor: ScheduledTaskExecutor,
     private readonly storePath?: string,
     private readonly defaultIdleSuspendMs = 1500,
+    private readonly onEvent?: ScheduleEventCallback,
   ) {
     this.load();
   }
@@ -162,6 +171,13 @@ export class ExternalScheduler {
     };
     rec.runs.push(runLog);
     this.persist();
+    this.onEvent?.({
+      kind: "run_started",
+      user_id: rec.user_id,
+      schedule_id: rec.id,
+      schedule_name: rec.name,
+      run: { ...runLog },
+    });
 
     let leaseId: string | undefined;
     try {
@@ -194,6 +210,13 @@ export class ExternalScheduler {
       }
       this.runningIds.delete(rec.id);
       this.persist();
+      this.onEvent?.({
+        kind: "run_finished",
+        user_id: rec.user_id,
+        schedule_id: rec.id,
+        schedule_name: rec.name,
+        run: { ...runLog },
+      });
 
       // 5. Schedule idle auto-suspend back to SUSPENDED_WARM
       if (rec.idle_suspend_ms > 0) {
@@ -203,6 +226,13 @@ export class ExternalScheduler {
             await this.sandboxd.suspendSandbox(rec.user_id);
             runLog.auto_suspended = true;
             this.persist();
+            this.onEvent?.({
+              kind: "auto_suspended",
+              user_id: rec.user_id,
+              schedule_id: rec.id,
+              schedule_name: rec.name,
+              run: { ...runLog },
+            });
           } catch {
             // ignore if VM deleted or already suspended
           }

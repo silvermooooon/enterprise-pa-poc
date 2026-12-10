@@ -301,6 +301,20 @@ export interface ApprovalRecord {
   created_at: string;
 }
 
+export interface TokenBindingMetadata {
+  token_id: string;
+  user_id: string;
+  sandbox_id: string;
+  allowed_hosts: string[];
+  allowed_path_prefixes?: string[];
+  allowed_methods?: string[];
+  deny_path_patterns?: string[];
+  require_approval_methods?: string[];
+  block_when_tainted: boolean;
+  expires_at: string;
+  created_at: string;
+}
+
 export class SentinelClient {
   constructor(public readonly adminUrl: string) {}
 
@@ -328,6 +342,15 @@ export class SentinelClient {
   listApprovals(status?: string) {
     const q = status ? `?status=${encodeURIComponent(status)}` : "";
     return this.req<{ approvals: ApprovalRecord[] }>("GET", `/v1/approvals${q}`);
+  }
+
+  async listBindings(userId?: string): Promise<{ bindings: TokenBindingMetadata[] }> {
+    const q = userId ? `?user_id=${encodeURIComponent(userId)}` : "";
+    try {
+      return await this.req<{ bindings: TokenBindingMetadata[] }>("GET", `/v1/bindings${q}`);
+    } catch {
+      return { bindings: [] };
+    }
   }
 
   approve(id: string) {

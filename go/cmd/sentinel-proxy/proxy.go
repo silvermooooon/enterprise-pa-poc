@@ -541,6 +541,10 @@ func (sp *SentinelProxy) AdminHandler() http.Handler {
 		}
 		writeJSON(w, http.StatusOK, resp)
 	})
+	mux.HandleFunc("GET /v1/bindings", func(w http.ResponseWriter, r *http.Request) {
+		userFilter := r.URL.Query().Get("user_id")
+		writeJSON(w, http.StatusOK, map[string]any{"bindings": sp.cfg.Vault.ListBindings(userFilter)})
+	})
 	mux.HandleFunc("GET /v1/approvals", func(w http.ResponseWriter, r *http.Request) {
 		statusFilter := r.URL.Query().Get("status")
 		sp.mu.RLock()
