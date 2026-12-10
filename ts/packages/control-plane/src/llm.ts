@@ -471,6 +471,40 @@ export class OpenAICompatibleProvider implements LLMProvider {
     return this.completeViaChat(messages, tools);
   }
 
+  private async fetchWithRetry(url: string, body: string, apiLabel: string): Promise<Response> {
+    const maxAttempts = 3;
+    let lastErr: unknown;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const res = await fetch(url, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${this.apiKey}`,
+          },
+          body,
+        });
+        if (res.ok) return res;
+        const retryableStatus = res.status === 429 || res.status >= 500;
+        if (retryableStatus && attempt < maxAttempts) {
+          await new Promise((r) => setTimeout(r, attempt * 500));
+          continue;
+        }
+        const errText = await res.text();
+        throw new Error(`${apiLabel} ${res.status}: ${errText}`);
+      } catch (err) {
+        lastErr = err;
+        const msg = err instanceof Error ? err.message : String(err);
+        const isApiHttpErr = msg.startsWith(`${apiLabel} `);
+        if (isApiHttpErr || attempt >= maxAttempts) {
+          throw err;
+        }
+        await new Promise((r) => setTimeout(r, attempt * 500));
+      }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+  }
+
   private async completeViaResponses(messages: ChatMessage[], tools: ToolDef[]): Promise<LLMResponse> {
     // Collect all tool_call_ids that have a matching tool output so we never send orphaned calls/outputs.
     const availableToolOutputIds = new Set<string>();
@@ -556,18 +590,11 @@ export class OpenAICompatibleProvider implements LLMProvider {
       tool_choice: "auto",
     };
 
-    const res = await fetch(`${this.baseUrl}/responses`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${this.apiKey}`,
-      },
-      body: JSON.stringify(payload),
-    });
-    if (!res.ok) {
-      const errText = await res.text();
-      throw new Error(`OpenAI Responses API ${res.status}: ${errText}`);
-    }
+    const res = await this.fetchWithRetry(
+      `${this.baseUrl}/responses`,
+      JSON.stringify(payload),
+      "OpenAI Responses API",
+    );
 
     const data = (await res.json()) as ResponsesApiPayload;
     const outputItems = Array.isArray(data.output) ? data.output : [];
@@ -669,18 +696,11 @@ export class OpenAICompatibleProvider implements LLMProvider {
       tool_choice: "auto",
     };
 
-    const res = await fetch(`${this.baseUrl}/chat/completions`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${this.apiKey}`,
-      },
-      body: JSON.stringify(payload),
-    });
-    if (!res.ok) {
-      const errText = await res.text();
-      throw new Error(`OpenAI Chat API ${res.status}: ${errText}`);
-    }
+    const res = await this.fetchWithRetry(
+      `${this.baseUrl}/chat/completions`,
+      JSON.stringify(payload),
+      "OpenAI Chat API",
+    );
     const data = (await res.json()) as {
       id?: string;
       usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
