@@ -15,6 +15,14 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
+function hasTotalRevenue(text: string): boolean {
+  return /1,?310,?000/.test(text);
+}
+
+function hasTopRegionNA(text: string): boolean {
+  return /\bNA\b/.test(text);
+}
+
 async function main() {
   const runner = new VerifyRunner("verify_05_agent_and_cron_wake");
   const sandboxdPort = await getFreePort();
@@ -66,33 +74,53 @@ async function main() {
     await sbx.writeFile("user_a", "/home/agent/workspace/sales.json", JSON.stringify(sampleData, null, 2));
 
     // 2. Turn 1: Multi-step Agent task (read sales.json -> write & run analyze.js -> write report.md -> publish HTML Space)
-    const turn1Res = await (
-      await fetch(`${cp.baseUrl}/api/users/user_a/chat`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          prompt:
-            "Analyze /home/agent/workspace/sales.json by writing and running a Node.js script, write a Markdown report to /home/agent/workspace/report.md with total revenue and top region, and create an HTML Space preview named sales-dashboard.",
-        }),
-      })
-    ).json();
+    const turn1Http = await fetch(`${cp.baseUrl}/api/users/user_a/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        prompt:
+          "Analyze /home/agent/workspace/sales.json by writing and running a Node.js script, write a Markdown report to /home/agent/workspace/report.md with total revenue and top region, and create an HTML Space preview named sales-dashboard.",
+      }),
+    });
+    const turn1Res = (await turn1Http.json()) as {
+      reply?: string;
+      tool_traces?: Array<{ tool: string; args: Record<string, unknown>; result: string }>;
+      error?: string;
+    };
+    if (!turn1Http.ok) {
+      throw new Error(`Turn 1 chat failed (${turn1Http.status}): ${turn1Res.error ?? JSON.stringify(turn1Res)}`);
+    }
 
     const reportTurn1 = await sbx.readFile("user_a", "/home/agent/workspace/report.md");
     const spaceResp = await fetch(`${cp.baseUrl}/spaces/user_a/sales-dashboard.html`);
     const spaceHtml = await spaceResp.text();
+    const turn1Tools = (turn1Res.tool_traces ?? []).map((t) => t.tool);
+    const ranCodeInVm = turn1Tools.includes("shell_exec");
+    const createdSpace = turn1Tools.includes("create_space_preview");
+    const validSpaceHtml =
+      spaceResp.status === 200 &&
+      /<html|<body|<h1|<!doctype/i.test(spaceHtml) &&
+      /sales|dashboard|1,?310,?000|\bNA\b/i.test(spaceHtml);
 
-    runner.metrics.turn1_tool_count = turn1Res.tool_traces?.length ?? 0;
+    runner.metrics.turn1_tool_count = turn1Tools.length;
+    runner.metrics.turn1_reply = turn1Res.reply ?? "";
     runner.assert(
       "turn1_agent_script_report_and_space_persisted",
-      reportTurn1.includes("1310000") &&
-        reportTurn1.includes("NA") &&
-        spaceResp.status === 200 &&
-        spaceHtml.includes("Quarterly Sales Space"),
-      { report_preview: reportTurn1.slice(0, 200), space_status: spaceResp.status },
+      ranCodeInVm &&
+        createdSpace &&
+        hasTotalRevenue(reportTurn1) &&
+        hasTopRegionNA(reportTurn1) &&
+        validSpaceHtml,
+      {
+        turn1_tools: turn1Tools,
+        report_preview: reportTurn1.slice(0, 300),
+        space_status: spaceResp.status,
+        space_preview: spaceHtml.slice(0, 200),
+      },
     );
 
     // 3. Turn 2: Cross-turn editing continuity on the persisted report.md
-    await fetch(`${cp.baseUrl}/api/users/user_a/chat`, {
+    const turn2Http = await fetch(`${cp.baseUrl}/api/users/user_a/chat`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -100,10 +128,19 @@ async function main() {
           "Edit /home/agent/workspace/report.md to append an Executive Note containing TURN_2_VERIFIED_CONTINUITY while keeping all existing metrics.",
       }),
     });
+    const turn2Res = (await turn2Http.json()) as {
+      reply?: string;
+      tool_traces?: Array<{ tool: string }>;
+      error?: string;
+    };
+    if (!turn2Http.ok) {
+      throw new Error(`Turn 2 chat failed (${turn2Http.status}): ${turn2Res.error ?? JSON.stringify(turn2Res)}`);
+    }
+    runner.metrics.turn2_reply = turn2Res.reply ?? "";
     const reportTurn2 = await sbx.readFile("user_a", "/home/agent/workspace/report.md");
     runner.assert(
       "turn2_edits_persisted_file_continuously",
-      reportTurn2.includes("1310000") && reportTurn2.includes("TURN_2_VERIFIED_CONTINUITY"),
+      hasTotalRevenue(reportTurn2) && reportTurn2.includes("TURN_2_VERIFIED_CONTINUITY"),
       { reportTurn2 },
     );
 
@@ -145,7 +182,7 @@ async function main() {
       output?: string;
     }
     let completedRun: CronRunInfo | null = null;
-    const deadline = Date.now() + 30_000;
+    const deadline = Date.now() + 90_000;
     while (Date.now() < deadline) {
       const listRes = (await (await fetch(`${cp.baseUrl}/api/schedules`)).json()) as {
         schedules: Array<{ id: string; runs: CronRunInfo[] }>;
@@ -155,10 +192,22 @@ async function main() {
         completedRun = found.runs[0];
         break;
       }
+      if (found && found.runs.length > 0 && found.runs[0].status === "FAILED") {
+        completedRun = found.runs[0];
+        break;
+      }
       await sleep(300);
     }
 
     const postCronInfo = await sbx.getSandbox("user_a");
+    const telemetry = cp.harness.getTelemetry("user_a");
+    runner.metrics.llm_provider = telemetry.llm_provider;
+    runner.metrics.llm_model = telemetry.llm_model;
+    runner.metrics.llm_api_mode = telemetry.llm_api_mode;
+    runner.metrics.response_ids = telemetry.response_ids;
+    runner.metrics.usage = telemetry.usage;
+    runner.metrics.total_tokens = telemetry.total_tokens;
+    runner.metrics.tool_calls_executed = telemetry.tool_calls_executed;
     runner.metrics.cron_run = completedRun;
     runner.metrics.post_cron_vm_state = postCronInfo.state;
 

@@ -3,7 +3,7 @@ import http from "node:http";
 import path from "node:path";
 import { CDPClient, CDPError, discoverPageTarget } from "../packages/control-plane/src/cdp-client.ts";
 import { CDPProxyClient, SandboxdClient, startDaemonProcess } from "../packages/control-plane/src/index.ts";
-import { MockLLMProvider } from "../packages/control-plane/src/llm.ts";
+import { createLLMProviderFromEnv } from "../packages/control-plane/src/llm.ts";
 import { RFBClient } from "../packages/control-plane/src/rfb-client.ts";
 import { startControlPlaneServer } from "../packages/control-plane/src/server.ts";
 import {
@@ -172,12 +172,13 @@ async function main() {
     path.join(workDir, "cdp-proxy.log"),
   );
 
+  const llm = createLLMProviderFromEnv();
   const cp = await startControlPlaneServer({
     port: cpPort,
     sandboxdUrl: `http://127.0.0.1:${sandboxdPort}`,
     sentinelAdminUrl: `http://127.0.0.1:${sentinelAdminPort}`,
     cdpProxyUrl: `http://127.0.0.1:${cdpProxyPort}`,
-    llm: new MockLLMProvider(),
+    llm,
   });
 
   const sbx = new SandboxdClient(`http://127.0.0.1:${sandboxdPort}`);
@@ -186,6 +187,10 @@ async function main() {
   let rfb: RFBClient | null = null;
 
   try {
+    runner.metrics.llm_provider = llm.name;
+    runner.metrics.llm_model = llm.model;
+    runner.metrics.llm_api_mode = llm.apiMode ?? llm.name;
+
     // 1. Boot real ARM64 Linux microVM and launch isolated Chromium Browser Cell
     await sbx.createSandbox({ sandbox_id: "user_a", user_id: "user_a", vcpus: 2, memory_mib: 1536 });
     const browserEp = await cp.harness.ensureBrowserStarted("user_a", false);
@@ -285,6 +290,16 @@ async function main() {
     );
 
     const turn2 = await cp.harness.runTurn("user_a", "HUMAN_TAKEOVER_COMPLETED — read the authenticated dashboard secret now.");
+    const telemetry = cp.harness.getTelemetry("user_a");
+    runner.metrics.llm_provider = telemetry.llm_provider;
+    runner.metrics.llm_model = telemetry.llm_model;
+    runner.metrics.llm_api_mode = telemetry.llm_api_mode;
+    runner.metrics.response_ids = telemetry.response_ids;
+    runner.metrics.usage = telemetry.usage;
+    runner.metrics.total_tokens = telemetry.total_tokens;
+    runner.metrics.tool_calls_executed = telemetry.tool_calls_executed;
+    runner.metrics.turn1_reply = turn1.reply;
+    runner.metrics.turn2_reply = turn2.reply;
     runner.assert(
       "agent_completed_task_reading_dashboard_secret_after_handback",
       turn2.reply.includes(DASHBOARD_SECRET),

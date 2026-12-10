@@ -4,12 +4,22 @@ export interface ToolDef {
   parameters: Record<string, unknown>;
 }
 
+export interface LLMUsage {
+  input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+}
+
+export type OpenAIApiMode = "auto" | "responses" | "chat";
+
 export interface ChatMessage {
   role: "system" | "user" | "assistant" | "tool";
   content: string;
   tool_call_id?: string;
   tool_calls?: ToolCall[];
   name?: string;
+  /** Raw Responses API output items (reasoning, message, function_call) preserved for lossless multi-turn replay. */
+  raw_output_items?: Record<string, unknown>[];
 }
 
 export interface ToolCall {
@@ -23,122 +33,131 @@ export interface LLMResponse {
   tool_calls: ToolCall[];
   provider: string;
   model: string;
+  api_mode?: "responses" | "chat" | "mock";
+  response_id?: string;
+  usage?: LLMUsage;
+  raw_output_items?: Record<string, unknown>[];
 }
 
 export interface LLMProvider {
   readonly name: string;
   readonly model: string;
+  readonly apiMode?: "responses" | "chat" | "mock";
   complete(messages: ChatMessage[], tools: ToolDef[]): Promise<LLMResponse>;
 }
 
 export const AGENT_TOOLS: ToolDef[] = [
   {
     name: "shell_exec",
-    description: "Run a shell command inside the user's isolated Linux microVM as unprivileged agent user.",
+    description:
+      "Run a bash shell command inside the user's isolated Linux microVM as unprivileged user 'agent' (default cwd: /home/agent/workspace). Returns JSON with stdout, stderr, and exit_code. Node.js (node) and standard Linux utilities are installed.",
     parameters: {
       type: "object",
       properties: {
         cmd: { type: "string", description: "Shell command to execute" },
-        cwd: { type: "string", description: "Optional working directory" },
+        cwd: { type: "string", description: "Optional working directory inside the microVM" },
       },
       required: ["cmd"],
     },
   },
   {
     name: "read_file",
-    description: "Read a UTF-8 file from the user's microVM workspace.",
+    description: "Read a UTF-8 file from the user's isolated microVM filesystem (e.g., /home/agent/workspace/sales.json).",
     parameters: {
       type: "object",
-      properties: { path: { type: "string" } },
+      properties: { path: { type: "string", description: "Absolute path inside the microVM" } },
       required: ["path"],
     },
   },
   {
     name: "write_file",
-    description: "Write a UTF-8 file into the user's microVM workspace.",
+    description: "Write or overwrite a UTF-8 file inside the user's microVM filesystem (parent directories are created automatically).",
     parameters: {
       type: "object",
       properties: {
-        path: { type: "string" },
-        content: { type: "string" },
+        path: { type: "string", description: "Absolute path inside the microVM" },
+        content: { type: "string", description: "Full UTF-8 text content to write" },
       },
       required: ["path", "content"],
     },
   },
   {
     name: "list_files",
-    description: "List files in a directory inside the user's microVM.",
+    description: "List files and directories inside the user's microVM.",
     parameters: {
       type: "object",
-      properties: { path: { type: "string" } },
+      properties: { path: { type: "string", description: "Directory path inside the microVM" } },
       required: ["path"],
     },
   },
   {
     name: "create_space_preview",
-    description: "Save an HTML artifact under /home/agent/spaces/<name>.html for live preview.",
+    description:
+      "Save an HTML artifact under /home/agent/spaces/<name>.html for live web preview. Provide a clean filename in 'name' (e.g., 'sales-dashboard') and a complete HTML document string in 'html'.",
     parameters: {
       type: "object",
       properties: {
-        name: { type: "string" },
-        html: { type: "string" },
+        name: { type: "string", description: "Space name (e.g., 'sales-dashboard')" },
+        html: { type: "string", description: "Complete HTML document content" },
       },
       required: ["name", "html"],
     },
   },
   {
     name: "browser_navigate",
-    description: "Navigate the user's isolated Browser Cell to a URL through host cdp-proxy.",
+    description: "Navigate the user's isolated Browser Cell (real Chromium) to a URL through host cdp-proxy and wait for the page to load.",
     parameters: {
       type: "object",
-      properties: { url: { type: "string" } },
+      properties: { url: { type: "string", description: "Target HTTP/HTTPS URL" } },
       required: ["url"],
     },
   },
   {
     name: "browser_snapshot",
-    description: "Read the current browser URL, title, text, and AXTree node count.",
+    description: "Inspect the active browser page. Returns JSON containing current url, title, visible body text, and AXTree node count.",
     parameters: { type: "object", properties: {} },
   },
   {
     name: "browser_click",
-    description: "Click a CSS selector on the active browser page.",
+    description: "Click a DOM element matching a CSS selector on the active browser page.",
     parameters: {
       type: "object",
-      properties: { selector: { type: "string" } },
+      properties: { selector: { type: "string", description: "CSS selector to click" } },
       required: ["selector"],
     },
   },
   {
     name: "browser_type",
-    description: "Type text into a CSS selector on the active browser page.",
+    description: "Type text into an input element matching a CSS selector on the active browser page.",
     parameters: {
       type: "object",
       properties: {
-        selector: { type: "string" },
-        text: { type: "string" },
+        selector: { type: "string", description: "CSS selector of the input element" },
+        text: { type: "string", description: "Text to enter" },
       },
       required: ["selector", "text"],
     },
   },
   {
     name: "request_human_takeover",
-    description: "Pause Agent browser control and hand over live display input to the human user for login/MFA/CAPTCHA.",
+    description:
+      "Pause Agent browser control and hand over live display/keyboard/mouse input to the human user whenever a page requires login credentials, SSO authentication, MFA/2FA, or CAPTCHA. Never guess passwords—call this immediately with a brief reason.",
     parameters: {
       type: "object",
-      properties: { reason: { type: "string" } },
+      properties: { reason: { type: "string", description: "Short explanation of why human takeover is required" } },
       required: ["reason"],
     },
   },
   {
     name: "schedule_task",
-    description: "Register an external 7x24 scheduled task in the host Control Plane.",
+    description:
+      "Register a NEW future 7x24 scheduled background task in the host Control Plane that automatically wakes the microVM. Only call this when asked to schedule a future job—never call it when you are already executing a triggered cron/background job.",
     parameters: {
       type: "object",
       properties: {
-        name: { type: "string" },
-        prompt: { type: "string" },
-        delay_ms: { type: "number" },
+        name: { type: "string", description: "Schedule name" },
+        prompt: { type: "string", description: "Instruction to run when triggered" },
+        delay_ms: { type: "number", description: "Delay in milliseconds before triggering" },
       },
       required: ["name", "prompt", "delay_ms"],
     },
@@ -152,6 +171,7 @@ export const AGENT_TOOLS: ToolDef[] = [
 export class MockLLMProvider implements LLMProvider {
   public readonly name = "mock";
   public readonly model = "mock-react-v1";
+  public readonly apiMode = "mock" as const;
 
   async complete(messages: ChatMessage[], _tools: ToolDef[]): Promise<LLMResponse> {
     const lastUser = [...messages].reverse().find((m) => m.role === "user")?.content ?? "";
@@ -301,28 +321,6 @@ export class MockLLMProvider implements LLMProvider {
       };
     }
 
-    // Pattern 3: Background 7x24 Cron wake task (verify_05 cron wake)
-    if (/cron|background|scheduled|heartbeat/i.test(lastUser)) {
-      if (step === 0) {
-        return {
-          provider: this.name,
-          model: this.model,
-          content: "Writing background cron execution log entry inside woken VM.",
-          tool_calls: [
-            mkCall("shell_exec", {
-              cmd: "echo \"CRON_WAKE_OK ts=$(date -u +%Y-%m-%dT%H:%M:%SZ) host=$(hostname)\" >> /home/agent/workspace/cron_runs.log && tail -n 1 /home/agent/workspace/cron_runs.log",
-            }),
-          ],
-        };
-      }
-      return {
-        provider: this.name,
-        model: this.model,
-        content: `Background scheduled task completed: ${toolResults[0]?.content ?? "OK"}`,
-        tool_calls: [],
-      };
-    }
-
     // Pattern 4: Browser task with Login/MFA Human Takeover (verify_06)
     const urlMatch = /https?:\/\/[^\s"'<>]+/.exec(lastUser);
     if (/browser|login|dashboard|takeover|mfa/i.test(lastUser)) {
@@ -404,45 +402,266 @@ export class MockLLMProvider implements LLMProvider {
   }
 }
 
+function normalizeApiMode(raw?: string): OpenAIApiMode {
+  const v = (raw ?? "auto").trim().toLowerCase();
+  if (v === "responses" || v === "chat" || v === "auto") return v;
+  return "auto";
+}
+
+function shouldUseResponsesApi(model: string, mode: OpenAIApiMode): boolean {
+  if (mode === "responses") return true;
+  if (mode === "chat") return false;
+  return /^(gpt-[56]|o[1-9])/i.test(model.trim());
+}
+
+interface ResponsesOutputContentPart {
+  type?: string;
+  text?: string;
+}
+
+interface ResponsesOutputItem extends Record<string, unknown> {
+  type?: string;
+  id?: string;
+  call_id?: string;
+  name?: string;
+  arguments?: string;
+  role?: string;
+  content?: ResponsesOutputContentPart[] | string;
+}
+
+interface ResponsesApiPayload {
+  id?: string;
+  output?: ResponsesOutputItem[];
+  output_text?: string;
+  usage?: {
+    input_tokens?: number;
+    output_tokens?: number;
+    total_tokens?: number;
+  };
+}
+
 /**
- * OpenAI-compatible Chat Completions provider (POST ${OPENAI_BASE_URL}/chat/completions).
- * Ready for live acceptance whenever OPENAI_API_KEY is configured.
+ * OpenAI-compatible provider supporting both:
+ * - OpenAI Responses API (POST ${OPENAI_BASE_URL}/responses) — auto-selected for gpt-6*, gpt-5*, o1..o9* or OPENAI_API_MODE=responses
+ * - OpenAI Chat Completions API (POST ${OPENAI_BASE_URL}/chat/completions) — for chat-only models/gateways or OPENAI_API_MODE=chat
  */
 export class OpenAICompatibleProvider implements LLMProvider {
   public readonly name = "openai";
   public readonly model: string;
+  public readonly apiMode: "responses" | "chat";
+  private readonly configuredMode: OpenAIApiMode;
   private readonly baseUrl: string;
   private readonly apiKey: string;
 
-  constructor(opts?: { apiKey?: string; baseUrl?: string; model?: string }) {
+  constructor(opts?: { apiKey?: string; baseUrl?: string; model?: string; apiMode?: OpenAIApiMode }) {
     this.apiKey = opts?.apiKey ?? process.env.OPENAI_API_KEY ?? "";
     this.baseUrl = (opts?.baseUrl ?? process.env.OPENAI_BASE_URL ?? "https://api.openai.com/v1").replace(/\/+$/, "");
     this.model = opts?.model ?? process.env.OPENAI_MODEL ?? "gpt-4o-mini";
+    this.configuredMode = normalizeApiMode(opts?.apiMode ?? process.env.OPENAI_API_MODE);
+    this.apiMode = shouldUseResponsesApi(this.model, this.configuredMode) ? "responses" : "chat";
     if (!this.apiKey) {
       throw new Error("OPENAI_API_KEY is required for OpenAICompatibleProvider");
     }
   }
 
   async complete(messages: ChatMessage[], tools: ToolDef[]): Promise<LLMResponse> {
-    const payload = {
+    if (this.apiMode === "responses") {
+      return this.completeViaResponses(messages, tools);
+    }
+    return this.completeViaChat(messages, tools);
+  }
+
+  private async completeViaResponses(messages: ChatMessage[], tools: ToolDef[]): Promise<LLMResponse> {
+    // Collect all tool_call_ids that have a matching tool output so we never send orphaned calls/outputs.
+    const availableToolOutputIds = new Set<string>();
+    for (const m of messages) {
+      if (m.role === "tool" && m.tool_call_id) {
+        availableToolOutputIds.add(m.tool_call_id);
+      }
+    }
+
+    const leadingSystemParts: string[] = [];
+    const input: Record<string, unknown>[] = [];
+    const emittedCallIds = new Set<string>();
+    let seenNonSystem = false;
+
+    for (const m of messages) {
+      if (m.role === "system") {
+        if (!seenNonSystem) {
+          if (m.content) leadingSystemParts.push(m.content);
+        } else if (m.content) {
+          input.push({ type: "message", role: "developer", content: m.content });
+        }
+        continue;
+      }
+      seenNonSystem = true;
+
+      if (m.role === "user") {
+        input.push({ type: "message", role: "user", content: m.content });
+        continue;
+      }
+
+      if (m.role === "assistant") {
+        if (m.raw_output_items && m.raw_output_items.length > 0) {
+          for (const rawItem of m.raw_output_items) {
+            if (rawItem.type === "function_call") {
+              const callId = String(rawItem.call_id ?? rawItem.id ?? "");
+              if (!callId || !availableToolOutputIds.has(callId)) continue;
+              emittedCallIds.add(callId);
+            }
+            input.push(rawItem);
+          }
+        } else {
+          if (m.content) {
+            input.push({ type: "message", role: "assistant", content: m.content });
+          }
+          if (m.tool_calls && m.tool_calls.length > 0) {
+            for (const tc of m.tool_calls) {
+              if (!availableToolOutputIds.has(tc.id)) continue;
+              emittedCallIds.add(tc.id);
+              input.push({
+                type: "function_call",
+                call_id: tc.id,
+                name: tc.name,
+                arguments: JSON.stringify(tc.arguments),
+              });
+            }
+          }
+        }
+        continue;
+      }
+
+      if (m.role === "tool") {
+        const callId = m.tool_call_id ?? "";
+        if (!callId || !emittedCallIds.has(callId)) continue;
+        input.push({
+          type: "function_call_output",
+          call_id: callId,
+          output: m.content,
+        });
+      }
+    }
+
+    const instructions = leadingSystemParts.join("\n\n").trim();
+    const payload: Record<string, unknown> = {
       model: this.model,
-      messages: messages.map((m) => {
-        if (m.role === "assistant" && m.tool_calls && m.tool_calls.length > 0) {
-          return {
+      ...(instructions ? { instructions } : {}),
+      input,
+      tools: tools.map((t) => ({
+        type: "function",
+        name: t.name,
+        description: t.description,
+        parameters: t.parameters,
+      })),
+      tool_choice: "auto",
+    };
+
+    const res = await fetch(`${this.baseUrl}/responses`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${this.apiKey}`,
+      },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      const errText = await res.text();
+      throw new Error(`OpenAI Responses API ${res.status}: ${errText}`);
+    }
+
+    const data = (await res.json()) as ResponsesApiPayload;
+    const outputItems = Array.isArray(data.output) ? data.output : [];
+    const toolCalls: ToolCall[] = [];
+    const textParts: string[] = [];
+
+    for (const item of outputItems) {
+      if (item.type === "function_call") {
+        const callId = String(item.call_id ?? item.id ?? `call_${toolCalls.length + 1}`);
+        const name = String(item.name ?? "");
+        let args: Record<string, unknown> = {};
+        try {
+          const parsed = JSON.parse(typeof item.arguments === "string" && item.arguments.trim() ? item.arguments : "{}");
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            args = parsed as Record<string, unknown>;
+          }
+        } catch {}
+        if (name) {
+          toolCalls.push({ id: callId, name, arguments: args });
+        }
+      } else if (item.type === "message") {
+        if (typeof item.content === "string") {
+          textParts.push(item.content);
+        } else if (Array.isArray(item.content)) {
+          for (const part of item.content) {
+            if ((part.type === "output_text" || part.type === "text") && typeof part.text === "string") {
+              textParts.push(part.text);
+            }
+          }
+        }
+      }
+    }
+
+    const content = textParts.join("\n").trim() || (typeof data.output_text === "string" ? data.output_text : "");
+    const usage: LLMUsage | undefined = data.usage
+      ? {
+          input_tokens: Number(data.usage.input_tokens ?? 0),
+          output_tokens: Number(data.usage.output_tokens ?? 0),
+          total_tokens: Number(data.usage.total_tokens ?? 0),
+        }
+      : undefined;
+
+    return {
+      content,
+      tool_calls: toolCalls,
+      provider: this.name,
+      model: this.model,
+      api_mode: "responses",
+      response_id: data.id,
+      usage,
+      raw_output_items: outputItems,
+    };
+  }
+
+  private async completeViaChat(messages: ChatMessage[], tools: ToolDef[]): Promise<LLMResponse> {
+    const availableToolOutputIds = new Set<string>();
+    for (const m of messages) {
+      if (m.role === "tool" && m.tool_call_id) {
+        availableToolOutputIds.add(m.tool_call_id);
+      }
+    }
+
+    const emittedCallIds = new Set<string>();
+    const serializedMessages: Record<string, unknown>[] = [];
+    for (const m of messages) {
+      if (m.role === "assistant" && m.tool_calls && m.tool_calls.length > 0) {
+        const pairedCalls = m.tool_calls.filter((tc) => availableToolOutputIds.has(tc.id));
+        for (const tc of pairedCalls) emittedCallIds.add(tc.id);
+        if (pairedCalls.length > 0) {
+          serializedMessages.push({
             role: "assistant",
             content: m.content || null,
-            tool_calls: m.tool_calls.map((tc) => ({
+            tool_calls: pairedCalls.map((tc) => ({
               id: tc.id,
               type: "function",
               function: { name: tc.name, arguments: JSON.stringify(tc.arguments) },
             })),
-          };
+          });
+        } else if (m.content) {
+          serializedMessages.push({ role: "assistant", content: m.content });
         }
-        if (m.role === "tool") {
-          return { role: "tool", tool_call_id: m.tool_call_id, content: m.content };
-        }
-        return { role: m.role, content: m.content };
-      }),
+        continue;
+      }
+      if (m.role === "tool") {
+        if (!m.tool_call_id || !emittedCallIds.has(m.tool_call_id)) continue;
+        serializedMessages.push({ role: "tool", tool_call_id: m.tool_call_id, content: m.content });
+        continue;
+      }
+      serializedMessages.push({ role: m.role, content: m.content });
+    }
+
+    const payload = {
+      model: this.model,
+      messages: serializedMessages,
       tools: tools.map((t) => ({
         type: "function",
         function: { name: t.name, description: t.description, parameters: t.parameters },
@@ -460,9 +679,11 @@ export class OpenAICompatibleProvider implements LLMProvider {
     });
     if (!res.ok) {
       const errText = await res.text();
-      throw new Error(`OpenAI API ${res.status}: ${errText}`);
+      throw new Error(`OpenAI Chat API ${res.status}: ${errText}`);
     }
     const data = (await res.json()) as {
+      id?: string;
+      usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
       choices?: Array<{
         message?: {
           content?: string | null;
@@ -478,11 +699,21 @@ export class OpenAICompatibleProvider implements LLMProvider {
       } catch {}
       return { id: tc.id, name: tc.function.name, arguments: args };
     });
+    const usage: LLMUsage | undefined = data.usage
+      ? {
+          input_tokens: Number(data.usage.prompt_tokens ?? 0),
+          output_tokens: Number(data.usage.completion_tokens ?? 0),
+          total_tokens: Number(data.usage.total_tokens ?? 0),
+        }
+      : undefined;
     return {
       content: msg?.content ?? "",
       tool_calls: toolCalls,
       provider: this.name,
       model: this.model,
+      api_mode: "chat",
+      response_id: data.id,
+      usage,
     };
   }
 }

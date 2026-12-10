@@ -1,6 +1,6 @@
 import { CDPClient, discoverPageTarget } from "./cdp-client.ts";
 import type { BrowserCellEndpoint, CDPProxyClient, SandboxdClient } from "./index.ts";
-import { AGENT_TOOLS, type ChatMessage, type LLMProvider } from "./llm.ts";
+import { AGENT_TOOLS, type ChatMessage, type LLMProvider, type LLMUsage } from "./llm.ts";
 import type { ExternalScheduler } from "./scheduler.ts";
 
 export interface TurnToolTrace {
@@ -14,11 +14,38 @@ export interface AgentTurnResult {
   reply: string;
   provider: string;
   model: string;
+  api_mode?: string;
+  response_ids: string[];
+  usage: LLMUsage;
   tool_traces: TurnToolTrace[];
   takeover_requested: boolean;
   takeover_reason?: string;
   spaces_created: string[];
 }
+
+export interface HarnessTelemetry {
+  llm_provider: string;
+  llm_model: string;
+  llm_api_mode: string;
+  turns_executed: number;
+  response_ids: string[];
+  usage: LLMUsage;
+  total_tokens: number;
+  tool_calls_executed: Array<{ turn: number; tool: string; args: Record<string, unknown> }>;
+}
+
+const AGENT_SYSTEM_PROMPT = [
+  "You are an enterprise Personal Agent operating inside a dedicated, hardware-isolated Linux microVM for this user.",
+  "Operational guidelines:",
+  "- Use read_file, write_file, list_files, and shell_exec to inspect data, write and execute code or scripts (Node.js is available as `node`), and persist files under /home/agent/workspace.",
+  "- Use create_space_preview to publish HTML dashboards or previews under /home/agent/spaces/<name>.html.",
+  "- When asked to edit or append to an existing file, read it first with read_file and preserve all existing content and metrics.",
+  "- If you are executing a triggered scheduled/background cron job, perform the requested action immediately using workspace tools—do NOT call schedule_task to re-schedule it.",
+  "- For browser tasks, use browser_navigate to open the requested URL and browser_snapshot to inspect the loaded page.",
+  "- SECURITY POLICY: If browser_snapshot shows a Login form, SSO sign-in, password prompt, MFA/2FA prompt, or CAPTCHA, NEVER guess credentials or try to sign in yourself—immediately call request_human_takeover with a concise reason so the human user can complete authentication over the live VNC stream.",
+  "- After human takeover completes (indicated by HUMAN_TAKEOVER_COMPLETED), call browser_snapshot to read the newly authenticated page and include the exact requested value verbatim in your final response.",
+  "- Once all requested actions are complete, return a concise final summary with the requested values or file paths.",
+].join("\n");
 
 export interface HandbackResult {
   mode: string;
@@ -36,6 +63,7 @@ export class AgentHarness {
   private browserEndpoints = new Map<string, BrowserCellEndpoint>();
   private cdpClients = new Map<string, CDPClient>();
   private initializedWorkspaces = new Set<string>();
+  private telemetry = new Map<string, HarnessTelemetry>();
 
   constructor(
     private readonly sandboxd: SandboxdClient,
@@ -46,6 +74,46 @@ export class AgentHarness {
 
   getHistory(userId: string): ChatMessage[] {
     return this.histories.get(userId) ?? [];
+  }
+
+  getTelemetry(userId: string): HarnessTelemetry {
+    const existing = this.telemetry.get(userId);
+    if (existing) {
+      return {
+        ...existing,
+        response_ids: [...existing.response_ids],
+        usage: { ...existing.usage },
+        tool_calls_executed: [...existing.tool_calls_executed],
+      };
+    }
+    return {
+      llm_provider: this.llm.name,
+      llm_model: this.llm.model,
+      llm_api_mode: this.llm.apiMode ?? this.llm.name,
+      turns_executed: 0,
+      response_ids: [],
+      usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
+      total_tokens: 0,
+      tool_calls_executed: [],
+    };
+  }
+
+  private getOrCreateTelemetry(userId: string): HarnessTelemetry {
+    let rec = this.telemetry.get(userId);
+    if (!rec) {
+      rec = {
+        llm_provider: this.llm.name,
+        llm_model: this.llm.model,
+        llm_api_mode: this.llm.apiMode ?? this.llm.name,
+        turns_executed: 0,
+        response_ids: [],
+        usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
+        total_tokens: 0,
+        tool_calls_executed: [],
+      };
+      this.telemetry.set(userId, rec);
+    }
+    return rec;
   }
 
   getBrowserEndpoint(userId: string): BrowserCellEndpoint | undefined {
@@ -161,12 +229,37 @@ export class AgentHarness {
     const snap = await client.getPageSnapshot();
     const shotB64 = await client.screenshotBase64();
 
-    // 5. Prune stale pre-takeover failed retries from conversation history and inject observation
+    // 5. Prune stale pre-takeover failed retries (CONTROL_OWNED_BY_HUMAN) cleanly while preserving call/output pairing
     const hist = this.histories.get(userId) ?? [];
     const beforeLen = hist.length;
-    const pruned = hist.filter(
-      (m) => !(m.role === "tool" && (m.content.includes("CONTROL_OWNED_BY_HUMAN") || m.content.includes("Login and MFA"))),
-    );
+    const prunedCallIds = new Set<string>();
+    for (const m of hist) {
+      if (m.role === "tool" && m.content.includes("CONTROL_OWNED_BY_HUMAN") && m.tool_call_id) {
+        prunedCallIds.add(m.tool_call_id);
+      }
+    }
+    const pruned: ChatMessage[] = [];
+    for (const m of hist) {
+      if (m.role === "tool" && m.tool_call_id && prunedCallIds.has(m.tool_call_id)) {
+        continue;
+      }
+      if (m.role === "assistant" && prunedCallIds.size > 0) {
+        const nextCalls = m.tool_calls?.filter((tc) => !prunedCallIds.has(tc.id));
+        const nextRaw = m.raw_output_items?.filter(
+          (item) => !(item.type === "function_call" && prunedCallIds.has(String(item.call_id ?? item.id ?? ""))),
+        );
+        if (!m.content && (!nextCalls || nextCalls.length === 0) && (!nextRaw || nextRaw.length === 0)) {
+          continue;
+        }
+        pruned.push({
+          ...m,
+          ...(m.tool_calls ? { tool_calls: nextCalls } : {}),
+          ...(m.raw_output_items ? { raw_output_items: nextRaw } : {}),
+        });
+        continue;
+      }
+      pruned.push(m);
+    }
     const prunedCount = beforeLen - pruned.length;
     const observation = `HUMAN_TAKEOVER_COMPLETED url=${snap.url} title="${snap.title}" ax_nodes=${snap.axNodeCount}`;
     pruned.push({ role: "system", content: observation });
@@ -184,7 +277,7 @@ export class AgentHarness {
     };
   }
 
-  async runTurn(userId: string, prompt: string, maxSteps = 8): Promise<AgentTurnResult> {
+  async runTurn(userId: string, prompt: string, maxSteps = 12): Promise<AgentTurnResult> {
     await this.ensureWorkspaceBootstrapped(userId);
 
     let history = this.histories.get(userId);
@@ -192,29 +285,62 @@ export class AgentHarness {
       history = [
         {
           role: "system",
-          content:
-            "You are an enterprise Personal Agent operating inside a dedicated Linux microVM. Use tools to inspect/edit files under /home/agent/workspace, execute code, publish HTML previews to /home/agent/spaces, schedule background tasks, or use the isolated Browser Cell.",
+          content: AGENT_SYSTEM_PROMPT,
         },
       ];
       this.histories.set(userId, history);
     }
     history.push({ role: "user", content: prompt });
 
+    const telemetry = this.getOrCreateTelemetry(userId);
+    telemetry.turns_executed += 1;
+    const turnNumber = telemetry.turns_executed;
+
     const traces: TurnToolTrace[] = [];
     const spacesCreated: string[] = [];
+    const responseIds: string[] = [];
+    const turnUsage: LLMUsage = { input_tokens: 0, output_tokens: 0, total_tokens: 0 };
+    let apiMode: string | undefined = this.llm.apiMode;
     let takeoverRequested = false;
     let takeoverReason: string | undefined;
     let finalReply = "";
 
     for (let i = 0; i < maxSteps; i++) {
       const resp = await this.llm.complete(history, AGENT_TOOLS);
+      if (resp.api_mode) {
+        apiMode = resp.api_mode;
+        telemetry.llm_api_mode = resp.api_mode;
+      }
+      if (resp.response_id) {
+        responseIds.push(resp.response_id);
+        telemetry.response_ids.push(resp.response_id);
+      }
+      if (resp.usage) {
+        turnUsage.input_tokens += resp.usage.input_tokens;
+        turnUsage.output_tokens += resp.usage.output_tokens;
+        turnUsage.total_tokens += resp.usage.total_tokens;
+        telemetry.usage.input_tokens += resp.usage.input_tokens;
+        telemetry.usage.output_tokens += resp.usage.output_tokens;
+        telemetry.usage.total_tokens += resp.usage.total_tokens;
+        telemetry.total_tokens = telemetry.usage.total_tokens;
+      }
+
       if (resp.tool_calls.length === 0) {
         finalReply = resp.content;
-        history.push({ role: "assistant", content: finalReply });
+        history.push({
+          role: "assistant",
+          content: finalReply,
+          ...(resp.raw_output_items ? { raw_output_items: resp.raw_output_items } : {}),
+        });
         break;
       }
 
-      history.push({ role: "assistant", content: resp.content, tool_calls: resp.tool_calls });
+      history.push({
+        role: "assistant",
+        content: resp.content,
+        tool_calls: resp.tool_calls,
+        ...(resp.raw_output_items ? { raw_output_items: resp.raw_output_items } : {}),
+      });
 
       for (const tc of resp.tool_calls) {
         const resultStr = await this.executeTool(userId, tc.name, tc.arguments, spacesCreated, (reason) => {
@@ -222,6 +348,7 @@ export class AgentHarness {
           takeoverReason = reason;
         });
         traces.push({ tool: tc.name, args: tc.arguments, result: resultStr });
+        telemetry.tool_calls_executed.push({ turn: turnNumber, tool: tc.name, args: tc.arguments });
         history.push({ role: "tool", tool_call_id: tc.id, name: tc.name, content: resultStr });
       }
 
@@ -237,6 +364,9 @@ export class AgentHarness {
       reply: finalReply,
       provider: this.llm.name,
       model: this.llm.model,
+      api_mode: apiMode,
+      response_ids: responseIds,
+      usage: turnUsage,
       tool_traces: traces,
       takeover_requested: takeoverRequested,
       takeover_reason: takeoverReason,

@@ -53,19 +53,26 @@ chmod +x scripts/dev.sh
 Open **http://127.0.0.1:5173** in your browser.
 - Default mode uses deterministic `MockLLMProvider` (`LLM_PROVIDER=mock`) — zero API keys required.
 
-### 3. Live Acceptance with `OPENAI_API_KEY`
-To run the Web UI or `verify_05` against a real OpenAI-compatible model:
+### 3. Live Acceptance with `OPENAI_API_KEY` (Responses API + Chat Completions)
+`OpenAICompatibleProvider` supports both OpenAI's **Responses API** (`/v1/responses`) and **Chat Completions API** (`/v1/chat/completions`) via `OPENAI_API_MODE=auto|responses|chat` (default: `auto`).
+- In `auto` mode, models matching `gpt-6*`, `gpt-5*`, or `o[1-9]*` (including verified **`gpt-6-luna`**) automatically use `POST /v1/responses` with multi-turn function tool calling, lossless `reasoning`/`output` item replay, and `resp_...` + token usage telemetry.
+- Chat-only models and custom OpenAI-compatible gateways continue using `POST /v1/chat/completions` (or force via `OPENAI_API_MODE=chat`).
+
+To run the Web UI, `verify_05`, or `verify_06` against a real OpenAI model such as **`gpt-6-luna`**:
 ```bash
 # Live Web UI stack:
 LLM_PROVIDER=openai \
 OPENAI_API_KEY="sk-..." \
-OPENAI_MODEL="gpt-4o-mini" \
+OPENAI_MODEL="gpt-6-luna" \
 OPENAI_BASE_URL="https://api.openai.com/v1" \
 ./scripts/dev.sh
 
-# Live Agent + 7x24 Cron Wake acceptance test:
+# Live Agent + 7x24 Cron Wake acceptance test (verified with gpt-6-luna via /v1/responses):
 cd ts
-LLM_PROVIDER=openai OPENAI_API_KEY="sk-..." OPENAI_MODEL="gpt-4o-mini" npm run verify:05
+LLM_PROVIDER=openai OPENAI_API_KEY="sk-..." OPENAI_MODEL="gpt-6-luna" npm run verify:05
+
+# Live Browser Cell + Human Takeover + Handback acceptance test (verified with gpt-6-luna via /v1/responses):
+LLM_PROVIDER=openai OPENAI_API_KEY="sk-..." OPENAI_MODEL="gpt-6-luna" npm run verify:06
 ```
 
 ## Automated Verification Suite (7 Independent Scripts)
