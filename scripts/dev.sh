@@ -28,12 +28,21 @@ fi
 
 mkdir -p "${DATA_DIR}/sandboxes" "${DATA_DIR}/logs"
 PIDS=()
+SANDBOXD_PID=""
 cleanup() {
   echo ""
   echo "[dev] Stopping all Enterprise PA services..."
+  # Terminate child --vz-worker processes owned by this sandboxd cleanly (prevents stale rootfs.raw locks on restart)
+  if [ -n "${SANDBOXD_PID}" ]; then
+    pkill -TERM -P "${SANDBOXD_PID}" 2>/dev/null || true
+  fi
   for pid in "${PIDS[@]:-}"; do
     kill -TERM "${pid}" 2>/dev/null || true
   done
+  sleep 0.5
+  if [ -n "${SANDBOXD_PID}" ]; then
+    pkill -KILL -P "${SANDBOXD_PID}" 2>/dev/null || true
+  fi
   wait 2>/dev/null || true
   rm -f "${SENTINEL_UDS}"
 }
@@ -60,7 +69,8 @@ echo "[dev] Starting sandboxd (HTTP :18080, MAX_ACTIVE_VMS=${MAX_ACTIVE_VMS:-4})
   --max-active-vms "${MAX_ACTIVE_VMS:-4}" \
   --max-active-ram-mib "${MAX_ACTIVE_RAM_MIB:-4096}" \
   >"${DATA_DIR}/logs/sandboxd.log" 2>&1 &
-PIDS+=($!)
+SANDBOXD_PID=$!
+PIDS+=("${SANDBOXD_PID}")
 
 echo "[dev] Starting cdp-proxy (HTTP/WS :18082)..."
 "${ROOT_DIR}/bin/cdp-proxy" \

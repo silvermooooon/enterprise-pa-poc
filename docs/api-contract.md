@@ -41,6 +41,9 @@ This document specifies the strictly decoupled, platform-agnostic Backend API ex
 - `{ type: "artifact" | "space", artifact: { kind, path, name, preview_url? } }`
 - `{ type: "compaction_divider", mode, tokens_before, tokens_after, messages_compacted, summary }`
 - `{ type: "outbox_notice", source, title, message }`
+- `{ type: "worker_sources", sources: WebSearchResultItem[], activity_id?, worker_id? }`
+
+`StructuredTurn` also carries optional Stage 8 fields: `stream_lane?: "main" | "subagent"`, `proactive?: boolean`, `activity_id?: string`, `worker_id?: string`, `sources?: WebSearchResultItem[]`, `quick_replies?: string[]`.
 
 ### Unified Quick Search
 - `GET /api/v1/users/:userId/search?q=...` (alias `GET /api/v1/search?q=...`) → `{ query, threads, spaces, schedules, files }`
@@ -107,6 +110,15 @@ This document specifies the strictly decoupled, platform-agnostic Backend API ex
 - `GET /api/v1/inbox?user_id=...` → `{ events: InboxEventRecord[], stats }`
 - `GET /api/v1/outbox?user_id=...` → `{ records: OutboxRecord[], stats }`
 
+### Interactive Async Sub-Agent Workers & Activity Runs (Stage 8 — Multi-Tenant Enforced)
+All routes enforce strict `record.user_id === :userId` ownership (returning HTTP `403` on cross-tenant access; never trusting `body.user_id` over `:userId`).
+- `GET /api/v1/users/:userId/activities?limit=50` (alias `GET /api/v1/activities`) → `{ activities: ActivityRunWithSubagents[], avatar_status: AvatarStatusState }` (sorted newest first; includes `main_steps` and nested `subagents[]` with every step, source list, fetched page metadata, and `summary`)
+- `GET /api/v1/users/:userId/activities/:activityId` → `ActivityRunWithSubagents` (HTTP `403` on cross-tenant access, `404` if not found)
+- `GET /api/v1/users/:userId/workers?status=running|completed|stopped|failed` (alias `GET /api/v1/workers`) → `{ workers: SubAgentWorker[], avatar_status: AvatarStatusState }`
+- `GET /api/v1/users/:userId/workers/:workerId` → `SubAgentWorker` (HTTP `403` on cross-tenant access, `404` if not found)
+- `POST /api/v1/users/:userId/workers/:workerId/steer` `{ instruction: string }` → `{ ok, worker, activity }` (enqueues high-priority mid-flight steering directive into running worker; HTTP `409` if worker is not running, `403` if wrong tenant)
+- `POST /api/v1/users/:userId/workers/:workerId/stop` `{ reason?: string }` → `{ ok, worker, activity }` (aborts running worker immediately and suppresses any stale completion push; HTTP `403` if wrong tenant)
+
 ## 3. Real-Time SSE Streams
 
 ### Turn Execution Stream (`POST /api/v1/users/:userId/threads/:threadId/chat/stream`)
@@ -124,7 +136,7 @@ This document specifies the strictly decoupled, platform-agnostic Backend API ex
 ### Per-User Resumable Sync Stream (`GET /api/v1/users/:userId/events` & `GET /api/v1/events`)
 - Response: `text/event-stream; charset=utf-8` with numeric `id: <seq>` per event and periodic `: ping` keepalives.
 - Reconnect with `Last-Event-ID: <seq>` (or `?last_event_id=<seq>`) immediately replays all buffered events with `id > seq`, enabling seamless Mobile background/foreground resume and multi-device sync.
-- Events: `connected`, `vm_state`, `approval_update`, `browser_state`, `schedule_run`, `thread_updated`, `file_updated`, `space_updated`, `connector_updated`, `settings_updated`, `memory_updated`, `dream_started`, `dream_completed`, `tracking_updated`, `outbox_dispatched`, `context_compacted`.
+- Events: `connected`, `vm_state`, `approval_update`, `browser_state`, `schedule_run`, `thread_updated`, `file_updated`, `space_updated`, `connector_updated`, `settings_updated`, `memory_updated`, `dream_started`, `dream_completed`, `tracking_updated`, `outbox_dispatched`, `context_compacted`, `avatar_status`, `activity_created`, `activity_updated`, `activity_completed`, `worker_spawned`, `worker_step`, `worker_steered`, `worker_completed`, `worker_stopped`, `worker_failed`, `assistant_proactive_message`.
 
 ## 4. Live Browser Pixel & Input Stream (WebSocket)
 

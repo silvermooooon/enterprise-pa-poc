@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   apiClient,
+  type ActivityRunWithSubagents,
   type AllowRule,
   type ApprovalRecord,
   type AuditEventRecord,
+  type AvatarStatusState,
   type BrowserState,
   type BrowserTaskInfo,
   type ConnectorBinding,
@@ -16,12 +18,14 @@ import {
   type ScheduleRecord,
   type SpaceRecord,
   type StructuredTurn,
+  type SubAgentWorker,
   type ThreadSummary,
   type TrackingListResponse,
   type TurnArtifact,
   type TurnStep,
   type UnifiedSearchResult,
 } from "./apiClient";
+import { ActivityDetailsModal } from "./components/ActivityDetailsModal";
 import { BrowserSessionPanel } from "./components/BrowserSessionPanel";
 import { ChatPane, type LiveStreamingTurn } from "./components/ChatPane";
 import { DockRail, type ActiveNavRoute } from "./components/DockRail";
@@ -142,6 +146,9 @@ export const App: React.FC = () => {
   const [dreams, setDreams] = useState<DreamDiaryEntry[]>([]);
   const [dreamBusy, setDreamBusy] = useState(false);
   const [trackingData, setTrackingData] = useState<TrackingListResponse | null>(null);
+  const [activities, setActivities] = useState<ActivityRunWithSubagents[]>([]);
+  const [avatarStatus, setAvatarStatus] = useState<AvatarStatusState | null>(null);
+  const [selectedActivityId, setSelectedActivityId] = useState<string | null>(null);
 
   // File Side Panel Content
   const [openFileContent, setOpenFileContent] = useState("");
@@ -173,7 +180,16 @@ export const App: React.FC = () => {
       setBrowserState(ov.browser_state ?? null);
       if (ov.active_browser_task !== undefined) setActiveBrowserTask(ov.active_browser_task ?? null);
       if (ov.browser_tasks) setBrowserTasks(ov.browser_tasks);
+      if (ov.avatar_status) setAvatarStatus(ov.avatar_status);
       if (ov.vnc_ws_url) setVncWsUrl(ov.vnc_ws_url);
+    } catch {}
+  }, [userId]);
+
+  const refreshActivities = useCallback(async () => {
+    try {
+      const res = await apiClient.listActivities(userId, 50);
+      setActivities(res.activities ?? []);
+      if (res.avatar_status) setAvatarStatus(res.avatar_status);
     } catch {}
   }, [userId]);
 
@@ -251,8 +267,10 @@ export const App: React.FC = () => {
     void refreshConnectors();
     void refreshTracking();
     void refreshMemoryAndDreams();
+    void refreshActivities();
 
-    const unsub = apiClient.subscribeUserEvents(userId, (eventType) => {
+    const unsub = apiClient.subscribeUserEvents(userId, (eventType, envelope) => {
+      const payload = ((envelope as { data?: Record<string, unknown> }).data ?? envelope) as Record<string, unknown>;
       if (eventType === "vm_state" || eventType === "approval_update" || eventType === "schedule_run") {
         void refreshOverview();
       }
@@ -280,10 +298,48 @@ export const App: React.FC = () => {
         void refreshTracking();
         void refreshMessages(activeThreadId);
       }
+      if (eventType === "avatar_status") {
+        setAvatarStatus(payload as unknown as AvatarStatusState);
+      }
+      if (
+        eventType === "activity_created" ||
+        eventType === "activity_updated" ||
+        eventType === "activity_completed"
+      ) {
+        const act = payload.activity as ActivityRunWithSubagents | undefined;
+        if (act && act.id) {
+          setActivities((prev) => {
+            const exists = prev.some((a) => a.id === act.id);
+            if (!exists) return [act, ...prev];
+            return prev.map((a) => (a.id === act.id ? act : a));
+          });
+        }
+        void refreshActivities();
+      }
+      if (
+        eventType === "worker_spawned" ||
+        eventType === "worker_step" ||
+        eventType === "worker_steered" ||
+        eventType === "worker_completed" ||
+        eventType === "worker_stopped" ||
+        eventType === "worker_failed"
+      ) {
+        void refreshActivities();
+      }
+      if (eventType === "assistant_proactive_message") {
+        const tid = String(payload.thread_id ?? "main");
+        const proactiveTurn = payload.turn as StructuredTurn | undefined;
+        if (tid === activeThreadId && proactiveTurn && proactiveTurn.id) {
+          setTurns((prev) => (prev.some((t) => t.id === proactiveTurn.id) ? prev : [...prev, proactiveTurn]));
+        }
+        void refreshActivities();
+        void refreshThreads();
+      }
     });
 
     const poll = window.setInterval(() => {
       void refreshOverview();
+      void refreshActivities();
     }, 3000);
 
     return () => {
@@ -301,6 +357,7 @@ export const App: React.FC = () => {
     refreshBrowserState,
     refreshMemoryAndDreams,
     refreshTracking,
+    refreshActivities,
   ]);
 
   // Quick Search Live Query
@@ -380,6 +437,49 @@ export const App: React.FC = () => {
     [approvals, userId],
   );
 
+  const activeWorkers = useMemo<SubAgentWorker[]>(() => {
+    const running: SubAgentWorker[] = [];
+    for (const act of activities) {
+      for (const w of act.subagents) {
+        if (w.status === "running") running.push(w);
+      }
+    }
+    return running;
+  }, [activities]);
+
+  const selectedActivity = useMemo(
+    () => (selectedActivityId ? activities.find((a) => a.id === selectedActivityId) ?? null : null),
+    [activities, selectedActivityId],
+  );
+
+  const handleStopWorker = useCallback(
+    async (workerId: string) => {
+      try {
+        await apiClient.stopWorker(userId, workerId, "用户在界面停止任务");
+        await refreshActivities();
+        showToast("已停止后台子智能体任务");
+      } catch (err) {
+        showToast(`停止失败：${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    [userId, refreshActivities, showToast],
+  );
+
+  const handleOpenActivityModal = useCallback(
+    (activityId: string) => {
+      setSelectedActivityId(activityId);
+      void apiClient
+        .getActivity(userId, activityId)
+        .then((fresh) => {
+          setActivities((prev) =>
+            prev.some((a) => a.id === fresh.id) ? prev.map((a) => (a.id === fresh.id ? fresh : a)) : [fresh, ...prev],
+          );
+        })
+        .catch(() => {});
+    },
+    [userId],
+  );
+
   const activityFeed = useMemo(() => {
     const items: Array<{ id: string; source: string; title: string; status: string; time: string; detail?: string }> = [];
     for (const sc of schedules) {
@@ -394,7 +494,7 @@ export const App: React.FC = () => {
         });
       }
     }
-    for (const t of [...turns].reverse().slice(0, 6)) {
+    for (const t of [...turns].reverse().filter((x) => !x.proactive && x.user_prompt.trim()).slice(0, 6)) {
       items.push({
         id: `turn-${t.id}`,
         source: "对话",
@@ -625,7 +725,7 @@ export const App: React.FC = () => {
             setStreamingTurn((cur) => (cur ? { ...cur, takeoverReason: evt.data.reason } : cur));
             void refreshBrowserState();
           } else if (evt.event === "done") {
-            setTurns((prev) => [...prev, evt.data.turn]);
+            setTurns((prev) => (prev.some((t) => t.id === evt.data.turn.id) ? prev : [...prev, evt.data.turn]));
             setStreamingTurn(null);
             if (abortControllerRef.current === ac) {
               abortControllerRef.current = null;
@@ -655,6 +755,7 @@ export const App: React.FC = () => {
         refreshFilesAndSpaces(),
         refreshBrowserState(),
         refreshMemoryAndDreams(),
+        refreshActivities(),
       ]);
     }
   };
@@ -777,7 +878,7 @@ export const App: React.FC = () => {
   const orbStatus: "idle" | "working" | "attention" | "suspended" =
     pendingApprovals.length > 0 || browserState?.mode === "HUMAN_TAKEOVER"
       ? "attention"
-      : streamingTurn
+      : streamingTurn || activeWorkers.length > 0
         ? "working"
         : vmInfo?.state === "SUSPENDED_WARM"
           ? "suspended"
@@ -870,6 +971,7 @@ export const App: React.FC = () => {
         vmWaking={vmBusy}
         browserState={browserState}
         activeBrowserTask={activeBrowserTask}
+        activeWorkers={activeWorkers}
         pendingApprovals={pendingApprovals}
         statusPanelOpen={rightPanel.kind === "status"}
         hasUnreadThreads={threads.some((t) => t.unread_count > 0)}
@@ -886,6 +988,8 @@ export const App: React.FC = () => {
         }}
         onOpenBrowserPanel={() => void handleOpenBrowserPanel()}
         onStopBrowserTask={() => void handleStopBrowser()}
+        onOpenActivityModal={handleOpenActivityModal}
+        onStopWorker={handleStopWorker}
         onOpenFilePanel={(fp, fn) => void handleOpenFilePanel(fp, fn)}
         onOpenSpacePreview={(name, fp) => {
           const found = spaces.find((s) => s.filename === name || s.path === fp);
@@ -943,6 +1047,8 @@ export const App: React.FC = () => {
               schedules={schedules}
               pendingApprovals={pendingApprovals}
               approvalHistory={approvalHistory}
+              activities={activities}
+              avatarStatus={avatarStatus}
               activityFeed={activityFeed}
               memoryOverview={memoryOverview}
               dreams={dreams}
@@ -965,6 +1071,8 @@ export const App: React.FC = () => {
                 openPanel({ kind: "goals" }, Math.round(window.innerWidth * 0.48));
               }}
               onOpenFile={(fp, fn) => void handleOpenFilePanel(fp, fn)}
+              onOpenActivityModal={handleOpenActivityModal}
+              onStopWorker={handleStopWorker}
               onTriggerDream={handleTriggerDream}
               onRollbackDream={handleRollbackDream}
               onToggleSchedulePause={async (id, currentlyEnabled) => {
@@ -1253,6 +1361,12 @@ export const App: React.FC = () => {
       />
 
       <KeyboardShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
+
+      <ActivityDetailsModal
+        activity={selectedActivity}
+        onClose={() => setSelectedActivityId(null)}
+        onStopWorker={handleStopWorker}
+      />
     </div>
   );
 };

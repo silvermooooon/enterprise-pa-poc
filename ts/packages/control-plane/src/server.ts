@@ -16,6 +16,7 @@ import { HttpError, MemoryManager, validateSandboxFilePath } from "./memory.ts";
 import { QuietOutbox } from "./outbox.ts";
 import { ExternalScheduler, type TimerKind } from "./scheduler.ts";
 import { TrackingManager, type GoalCategory, type NotifyPolicy, type TrackerCheckType, type TrackingKind, type TrackingStatus } from "./tracking.ts";
+import { WorkerManager, type ActivityStatus } from "./workers.ts";
 
 export interface ControlPlaneOptions {
   port: number;
@@ -27,6 +28,7 @@ export interface ControlPlaneOptions {
   inboxStorePath?: string;
   outboxStorePath?: string;
   trackingStorePath?: string;
+  workerStorePath?: string;
   defaultIdleSuspendMs?: number;
   compactThresholdTokens?: number;
   llm?: LLMProvider;
@@ -42,6 +44,7 @@ export interface RunningControlPlane {
   inbox: EventInbox;
   outbox: QuietOutbox;
   tracking: TrackingManager;
+  workers: WorkerManager;
   events: UserEventBus;
   sandboxd: SandboxdClient;
   sentinel?: SentinelClient;
@@ -123,6 +126,7 @@ export async function startControlPlaneServer(opts: ControlPlaneOptions): Promis
   const inboxStorePath = opts.inboxStorePath ?? (storeBaseDir ? path.join(storeBaseDir, "inbox.json") : undefined);
   const outboxStorePath = opts.outboxStorePath ?? (storeBaseDir ? path.join(storeBaseDir, "outbox.json") : undefined);
   const trackingStorePath = opts.trackingStorePath ?? (storeBaseDir ? path.join(storeBaseDir, "tracking.json") : undefined);
+  const workerStorePath = opts.workerStorePath ?? (storeBaseDir ? path.join(storeBaseDir, "workers-activities.json") : undefined);
 
   let harnessRef!: AgentHarness;
   const memory = new MemoryManager(sandboxd, { compactThresholdTokens: opts.compactThresholdTokens });
@@ -200,8 +204,21 @@ export async function startControlPlaneServer(opts: ControlPlaneOptions): Promis
     },
     inbox,
   );
-  const harness = new AgentHarness(sandboxd, initialLlm, cdpProxy, scheduler, memory, tracking);
+  const harness = new AgentHarness(sandboxd, initialLlm, cdpProxy, scheduler, memory, tracking, events);
   harnessRef = harness;
+  const workers = new WorkerManager(
+    events,
+    {
+      getLLM: () => harness.llm,
+      executeSandboxTool: (uid, tid, incognito, toolName, args) =>
+        harness.executeWorkerTool(uid, tid, incognito, toolName, args),
+      onWorkerCompleted: async (worker, activity) => {
+        await harness.appendProactiveWorkerReply(worker.user_id, worker.thread_id, worker, activity);
+      },
+    },
+    workerStorePath,
+  );
+  harness.setWorkerManager(workers);
   scheduler.start(200);
 
   const getPublicSettings = () => ({
@@ -1085,6 +1102,85 @@ export async function startControlPlaneServer(opts: ControlPlaneOptions): Promis
       return true;
     }
 
+    // =========================================================================
+    // Stage 8: Interactive Async Sub-Agent Workers & Activity Runs (Multi-Tenant 403)
+    // =========================================================================
+    if (method === "GET" && sub === "activities") {
+      const limit = Number(url.searchParams.get("limit") ?? 50) || 50;
+      sendJson(
+        res,
+        200,
+        {
+          activities: workers.listActivities(userId, limit),
+          avatar_status: workers.getAvatarStatus(userId),
+        },
+        clientType,
+      );
+      return true;
+    }
+
+    const activityIdMatch = /^activities\/([^/]+)$/.exec(sub);
+    if (method === "GET" && activityIdMatch) {
+      const activityId = decodeURIComponent(activityIdMatch[1]);
+      const act = workers.getActivityForUser(userId, activityId);
+      if (!act) {
+        sendJson(res, 404, { error: `Activity ${activityId} not found` }, clientType);
+        return true;
+      }
+      sendJson(res, 200, act, clientType);
+      return true;
+    }
+
+    if (method === "GET" && sub === "workers") {
+      const statusParam = url.searchParams.get("status") as ActivityStatus | null;
+      const validStatus: ActivityStatus | undefined =
+        statusParam && ["running", "completed", "stopped", "failed"].includes(statusParam)
+          ? statusParam
+          : undefined;
+      sendJson(
+        res,
+        200,
+        {
+          workers: workers.listWorkers(userId, validStatus ? { status: validStatus } : undefined),
+          avatar_status: workers.getAvatarStatus(userId),
+        },
+        clientType,
+      );
+      return true;
+    }
+
+    const workerSteerMatch = /^workers\/([^/]+)\/steer$/.exec(sub);
+    if (method === "POST" && workerSteerMatch) {
+      const workerId = decodeURIComponent(workerSteerMatch[1]);
+      const body = await readJsonBody<{ user_id?: string; instruction?: string }>(req);
+      const uid = resolveEffectiveUserId(body.user_id);
+      const result = workers.steerWorker(uid, workerId, String(body.instruction ?? ""));
+      sendJson(res, 200, { ok: true, ...result }, clientType);
+      return true;
+    }
+
+    const workerStopMatch = /^workers\/([^/]+)\/stop$/.exec(sub);
+    if (method === "POST" && workerStopMatch) {
+      const workerId = decodeURIComponent(workerStopMatch[1]);
+      const body = await readJsonBody<{ user_id?: string; reason?: string }>(req);
+      const uid = resolveEffectiveUserId(body.user_id);
+      const result = workers.stopWorker(uid, workerId, body.reason);
+      sendJson(res, 200, { ok: true, ...result }, clientType);
+      return true;
+    }
+
+    const workerIdMatch = /^workers\/([^/]+)$/.exec(sub);
+    if (method === "GET" && workerIdMatch) {
+      const workerId = decodeURIComponent(workerIdMatch[1]);
+      const w = workers.getWorkerForUser(userId, workerId);
+      if (!w) {
+        sendJson(res, 404, { error: `Worker ${workerId} not found` }, clientType);
+        return true;
+      }
+      sendJson(res, 200, w, clientType);
+      return true;
+    }
+
     // Event Inbox & Quiet Outbox Inspection
     if (method === "GET" && sub === "inbox") {
       sendJson(
@@ -1279,6 +1375,8 @@ export async function startControlPlaneServer(opts: ControlPlaneOptions): Promis
             browser_state: browserState,
             active_browser_task: harness.getActiveBrowserTask(defaultUserId),
             browser_tasks: harness.getBrowserTasks(defaultUserId),
+            avatar_status: workers.getAvatarStatus(defaultUserId),
+            active_workers: workers.listWorkers(defaultUserId, { status: "running" }),
             cdp_proxy_url: opts.cdpProxyUrl ?? null,
             vnc_ws_url: cdpProxy ? cdpProxy.vncWsUrl() : null,
           },
@@ -1369,7 +1467,7 @@ export async function startControlPlaneServer(opts: ControlPlaneOptions): Promis
 
       // Convenience unscoped multi-client routes (default user via ?user_id=... or "user_a")
       const unscopedUserSub =
-        /^\/api\/(events|search|threads(?:\/.*)?|files(?:\/.*)?|spaces|browser(?:\/.*)?|connectors(?:\/.*)?|chat\/abort|memory(?:\/.*)?|tracking(?:\/.*)?|inbox|outbox)$/.exec(
+        /^\/api\/(events|search|threads(?:\/.*)?|files(?:\/.*)?|spaces|browser(?:\/.*)?|connectors(?:\/.*)?|chat\/abort|memory(?:\/.*)?|tracking(?:\/.*)?|activities(?:\/.*)?|workers(?:\/.*)?|inbox|outbox)$/.exec(
           pathname,
         );
       if (unscopedUserSub) {
@@ -1559,6 +1657,7 @@ export async function startControlPlaneServer(opts: ControlPlaneOptions): Promis
     inbox,
     outbox,
     tracking,
+    workers,
     events,
     sandboxd,
     sentinel,
@@ -1566,6 +1665,7 @@ export async function startControlPlaneServer(opts: ControlPlaneOptions): Promis
     close: async () => {
       clearInterval(watcherTimer);
       scheduler.stop();
+      await workers.close();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     },
   };

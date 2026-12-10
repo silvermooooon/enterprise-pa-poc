@@ -1,6 +1,8 @@
-import React, { useState } from "react";
+import React, { useMemo, useState } from "react";
 import type {
+  ActivityRunWithSubagents,
   ApprovalRecord,
+  AvatarStatusState,
   BrowserState,
   BrowserTaskInfo,
   DreamDiaryEntry,
@@ -13,6 +15,7 @@ import {
   AgentOrbAvatar,
   IconCheck,
   IconChevronDown,
+  IconChevronRight,
   IconClose,
   IconEdit,
   IconFile,
@@ -22,8 +25,10 @@ import {
   IconPlus,
   IconRefresh,
   IconRollback,
+  IconSearch,
   IconShieldAlert,
   IconSparkles,
+  IconStop,
 } from "../icons";
 
 export type StatusPanelTab = "activity" | "approvals" | "computer" | "identity";
@@ -40,6 +45,8 @@ interface StatusPanelProps {
   schedules: ScheduleRecord[];
   pendingApprovals: ApprovalRecord[];
   approvalHistory: ApprovalRecord[];
+  activities: ActivityRunWithSubagents[];
+  avatarStatus: AvatarStatusState | null;
   activityFeed: Array<{ id: string; source: string; title: string; status: string; time: string; detail?: string }>;
   memoryOverview: MemoryOverviewResponse | null;
   dreams: DreamDiaryEntry[];
@@ -49,6 +56,8 @@ interface StatusPanelProps {
   onStartNewBrowser: () => Promise<void>;
   onOpenAllGoals: () => void;
   onOpenFile: (path: string, name: string) => void;
+  onOpenActivityModal: (activityId: string) => void;
+  onStopWorker: (workerId: string) => Promise<void>;
   onTriggerDream: () => Promise<void>;
   onRollbackDream: (dreamId: string) => Promise<void>;
   onToggleSchedulePause: (id: string, paused: boolean) => Promise<void>;
@@ -84,6 +93,27 @@ function timeAgo(iso?: string): string {
   return `${Math.floor(mins / 60)}h 前`;
 }
 
+function formatDayGroupLabel(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "今天";
+  const now = new Date();
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const startOfTarget = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const diffDays = Math.round((startOfToday - startOfTarget) / 86_400_000);
+  if (diffDays === 0) return "今天";
+  if (diffDays === 1) return "昨天";
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  return `${mm}月${dd}日`;
+}
+
+function formatClock(iso?: string): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
 export const StatusPanel: React.FC<StatusPanelProps> = ({
   activeTab,
   onTabChange,
@@ -96,6 +126,8 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
   schedules,
   pendingApprovals,
   approvalHistory,
+  activities,
+  avatarStatus,
   activityFeed,
   memoryOverview,
   dreams,
@@ -105,6 +137,8 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
   onStartNewBrowser,
   onOpenAllGoals,
   onOpenFile,
+  onOpenActivityModal,
+  onStopWorker,
   onTriggerDream,
   onRollbackDream,
   onToggleSchedulePause,
@@ -115,20 +149,41 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
   const [expandedActivityId, setExpandedActivityId] = useState<string | null>(null);
   const [expandedDreamId, setExpandedDreamId] = useState<string | null>(null);
   const [alwaysMenuId, setAlwaysMenuId] = useState<string | null>(null);
+  const [collapsedDays, setCollapsedDays] = useState<Record<string, boolean>>({});
 
   const vmState = (vmInfo?.state ?? "COLD").toUpperCase();
   const isRunning = vmState === "RUNNING";
   const isSuspended = vmState === "SUSPENDED_WARM";
   const isTakeover = browserState?.mode === "HUMAN_TAKEOVER";
+  const runningActivity = useMemo(() => activities.find((a) => a.status === "running") ?? null, [activities]);
+  const isWorkerActive = avatarStatus?.state === "working" || Boolean(runningActivity);
+
+  const groupedActivities = useMemo(() => {
+    const groups: Array<{ label: string; items: ActivityRunWithSubagents[] }> = [];
+    const byLabel = new Map<string, ActivityRunWithSubagents[]>();
+    for (const act of activities) {
+      const lbl = formatDayGroupLabel(act.created_at);
+      let arr = byLabel.get(lbl);
+      if (!arr) {
+        arr = [];
+        byLabel.set(lbl, arr);
+        groups.push({ label: lbl, items: arr });
+      }
+      arr.push(act);
+    }
+    return groups;
+  }, [activities]);
 
   const orbStatus: "idle" | "working" | "attention" | "suspended" =
     pendingApprovals.length > 0 || isTakeover
       ? "attention"
-      : isSuspended
-        ? "suspended"
-        : isRunning
-          ? "idle"
-          : "idle";
+      : isWorkerActive
+        ? "working"
+        : isSuspended
+          ? "suspended"
+          : isRunning
+            ? "idle"
+            : "idle";
 
   const driverBadge = (poolStats?.driver ?? "").toLowerCase().includes("firecracker")
     ? "AWS Firecracker"
@@ -146,20 +201,30 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
         <IconClose size={15} />
       </button>
 
-      {/* Top centered Agent Avatar + Name + Live Status (156px) */}
+      {/* Top centered Agent Avatar + Name + Dynamic Live Status (156px) */}
       <div className="status-panel-hero">
         <AgentOrbAvatar size={58} status={orbStatus} />
         <div className="status-hero-name">Enterprise PA</div>
-        <div className="status-hero-sub">
-          {pendingApprovals.length > 0
-            ? `${pendingApprovals.length} 项出网审批待处理`
-            : isTakeover
-              ? "浏览器等待你接管"
-              : isRunning
-                ? "专属安全云电脑运行中"
-                : isSuspended
-                  ? "云电脑已挂起 · 0 Host RAM"
-                  : "专属云电脑就绪"}
+        <div
+          className={`status-hero-sub ${isWorkerActive ? "is-working" : ""}`}
+          data-testid="status-hero-live-status"
+        >
+          {pendingApprovals.length > 0 ? (
+            `${pendingApprovals.length} 项出网审批待处理`
+          ) : isTakeover ? (
+            "浏览器等待你接管"
+          ) : isWorkerActive ? (
+            <span className="status-hero-live-pill">
+              <IconSearch size={12} />
+              <span>{avatarStatus?.subtitle || runningActivity?.subtitle || avatarStatus?.label || "后台子智能体运行中"}</span>
+            </span>
+          ) : isRunning ? (
+            "● 已连接 · 专属安全云电脑运行中"
+          ) : isSuspended ? (
+            "● 已连接 · 云电脑挂起 (0 RAM)"
+          ) : (
+            "● 已连接 · 专属云电脑就绪"
+          )}
         </div>
       </div>
 
@@ -272,14 +337,109 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
             <div>
               <div className="panel-section-head">
                 <span>活动记录 · Activity</span>
+                {activities.length > 0 && (
+                  <span style={{ fontSize: 11, color: "var(--text-tertiary)" }}>
+                    点击查看子智能体详情
+                  </span>
+                )}
               </div>
-              {activityFeed.length === 0 ? (
-                <div className="muse-card" style={{ fontSize: 13, color: "var(--text-secondary)" }}>
-                  对话执行、定时巡检与浏览器任务记录将实时汇总在此。
+
+              {groupedActivities.length > 0 && (
+                <div className="activity-day-list" data-testid="status-activities-list">
+                  {groupedActivities.map((grp) => {
+                    const isCollapsed = Boolean(collapsedDays[grp.label]);
+                    return (
+                      <div key={grp.label} className="activity-day-group" data-testid={`activity-day-group-${grp.label}`}>
+                        <button
+                          type="button"
+                          className="activity-day-header"
+                          onClick={() =>
+                            setCollapsedDays((prev) => ({ ...prev, [grp.label]: !prev[grp.label] }))
+                          }
+                        >
+                          {isCollapsed ? <IconChevronRight size={12} /> : <IconChevronDown size={12} />}
+                          <span>{grp.label}</span>
+                          <span className="activity-day-count">{grp.items.length}</span>
+                        </button>
+                        {!isCollapsed && (
+                          <div className="activity-day-rows">
+                            {grp.items.map((act) => {
+                              const runningWorker = act.subagents.find((w) => w.status === "running");
+                              return (
+                                <div
+                                  key={act.id}
+                                  className={`activity-run-row status-${act.status}`}
+                                  data-testid={`activity-row-${act.id}`}
+                                  data-activity-status={act.status}
+                                  role="button"
+                                  tabIndex={0}
+                                  onClick={() => onOpenActivityModal(act.id)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter" || e.key === " ") {
+                                      e.preventDefault();
+                                      onOpenActivityModal(act.id);
+                                    }
+                                  }}
+                                >
+                                  <span className={`activity-row-icon ${act.status}`}>
+                                    {act.status === "running" ? (
+                                      <span className="activity-spinner-dot" />
+                                    ) : act.status === "completed" ? (
+                                      <IconCheck size={12} />
+                                    ) : act.status === "stopped" ? (
+                                      <IconStop size={10} />
+                                    ) : (
+                                      <IconShieldAlert size={12} />
+                                    )}
+                                  </span>
+                                  <div className="activity-row-main">
+                                    <div className="activity-row-top">
+                                      <span className="activity-row-title">{act.title}</span>
+                                      <span className="activity-row-time">{formatClock(act.updated_at)}</span>
+                                    </div>
+                                    <div className="activity-row-sub">
+                                      {act.status === "running"
+                                        ? `进行中 · ${act.subtitle}`
+                                        : act.status === "completed"
+                                          ? act.subtitle || "已完成"
+                                          : act.status === "stopped"
+                                            ? "已停止"
+                                            : act.subtitle || "执行失败"}
+                                    </div>
+                                  </div>
+                                  {act.status === "running" && runningWorker && (
+                                    <button
+                                      type="button"
+                                      className="activity-row-stop-btn"
+                                      aria-label="停止任务"
+                                      title="停止任务"
+                                      data-testid={`activity-stop-btn-${act.id}`}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        void onStopWorker(runningWorker.id);
+                                      }}
+                                    >
+                                      <IconStop size={11} />
+                                    </button>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
-              ) : (
-                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                  {activityFeed.slice(0, 12).map((item) => {
+              )}
+
+              {groupedActivities.length === 0 && activityFeed.length === 0 ? (
+                <div className="muse-card" style={{ fontSize: 13, color: "var(--text-secondary)" }}>
+                  对话执行、后台子智能体调研、定时巡检与浏览器任务记录将实时汇总在此。
+                </div>
+              ) : activityFeed.length > 0 ? (
+                <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: groupedActivities.length > 0 ? 10 : 0 }}>
+                  {activityFeed.slice(0, 8).map((item) => {
                     const isExp = expandedActivityId === item.id;
                     return (
                       <div
@@ -304,7 +464,7 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
                     );
                   })}
                 </div>
-              )}
+              ) : null}
             </div>
           </>
         )}

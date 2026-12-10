@@ -5,6 +5,7 @@ import type {
   BrowserTaskInfo,
   SandboxInfo,
   StructuredTurn,
+  SubAgentWorker,
   ThreadSummary,
   TurnArtifact,
   TurnStep,
@@ -74,6 +75,7 @@ interface ChatPaneProps {
   vmWaking: boolean;
   browserState: BrowserState | null;
   activeBrowserTask: BrowserTaskInfo | null;
+  activeWorkers: SubAgentWorker[];
   pendingApprovals: ApprovalRecord[];
   statusPanelOpen: boolean;
   hasUnreadThreads: boolean;
@@ -84,6 +86,8 @@ interface ChatPaneProps {
   onToggleStatusPanel: () => void;
   onOpenBrowserPanel: () => void;
   onStopBrowserTask: () => void;
+  onOpenActivityModal: (activityId: string) => void;
+  onStopWorker: (workerId: string) => Promise<void>;
   onOpenFilePanel: (filePath: string, fileName: string) => void;
   onOpenSpacePreview: (name: string, path: string) => void;
   onCreateSpaceFromProposal: (name: string) => Promise<void>;
@@ -150,6 +154,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   vmWaking,
   browserState,
   activeBrowserTask,
+  activeWorkers,
   pendingApprovals,
   statusPanelOpen,
   hasUnreadThreads,
@@ -160,6 +165,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   onToggleStatusPanel,
   onOpenBrowserPanel,
   onStopBrowserTask,
+  onOpenActivityModal,
+  onStopWorker,
   onOpenFilePanel,
   onOpenSpacePreview,
   onCreateSpaceFromProposal,
@@ -307,7 +314,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const orbStatus: "idle" | "working" | "attention" | "suspended" =
     pendingApprovals.length > 0 || isTakeoverActive
       ? "attention"
-      : streamingTurn
+      : streamingTurn || activeWorkers.length > 0
         ? "working"
         : vmInfo?.state === "SUSPENDED_WARM"
           ? "suspended"
@@ -790,50 +797,100 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                   : "completed";
 
                 return (
-                  <section className="turn-group" key={turn.id} data-testid={`chat-turn-${turn.id}`}>
-                    {/* User Bubble */}
-                    <div className="user-msg-row">
-                      <div className="user-bubble" data-testid="hatch-user-bubble">
-                        {turn.user_prompt}
-                      </div>
-                      {turn.attachments.length > 0 && (
-                        <div className="msg-attachments-strip">
-                          {turn.attachments.map((att) => (
-                            <span className="msg-attachment-chip" key={att}>
-                              <IconFile size={12} />
-                              {att}
-                            </span>
-                          ))}
+                  <section
+                    className={`turn-group ${turn.proactive ? "is-proactive" : ""}`}
+                    key={turn.id}
+                    data-testid={`chat-turn-${turn.id}`}
+                    data-proactive={turn.proactive ? "true" : undefined}
+                  >
+                    {/* User Bubble (omitted for proactive background worker completion turns!) */}
+                    {Boolean(turn.user_prompt?.trim()) && (
+                      <div className="user-msg-row">
+                        <div className="user-bubble" data-testid="hatch-user-bubble">
+                          {turn.user_prompt}
                         </div>
-                      )}
-                      <div className="msg-hover-actions">
-                        <button
-                          type="button"
-                          className="msg-action-pill"
-                          onClick={() => void handleCopyText(turn.user_prompt)}
-                        >
-                          <IconCopy size={12} /> 复制
-                        </button>
-                        <button
-                          type="button"
-                          className="msg-action-pill"
-                          onClick={() => {
-                            setQuotedText(turn.user_prompt);
-                            textareaRef.current?.focus();
-                          }}
-                        >
-                          <IconReply size={12} /> 引用
-                        </button>
+                        {turn.attachments.length > 0 && (
+                          <div className="msg-attachments-strip">
+                            {turn.attachments.map((att) => (
+                              <span className="msg-attachment-chip" key={att}>
+                                <IconFile size={12} />
+                                {att}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                        <div className="msg-hover-actions">
+                          <button
+                            type="button"
+                            className="msg-action-pill"
+                            onClick={() => void handleCopyText(turn.user_prompt)}
+                          >
+                            <IconCopy size={12} /> 复制
+                          </button>
+                          <button
+                            type="button"
+                            className="msg-action-pill"
+                            onClick={() => {
+                              setQuotedText(turn.user_prompt);
+                              textareaRef.current?.focus();
+                            }}
+                          >
+                            <IconReply size={12} /> 引用
+                          </button>
+                        </div>
                       </div>
-                    </div>
+                    )}
 
                     {/* Assistant Blocks */}
                     <div className="assistant-msg-block">
+                      {turn.proactive && (
+                        <div className="proactive-worker-badge" data-testid="proactive-worker-badge">
+                          <IconSparkles size={12} />
+                          <span>后台子智能体已完成并推送结果</span>
+                        </div>
+                      )}
+
                       <ToolAccordion steps={turn.steps} />
 
                       {turn.reply && (
                         <div className="assistant-prose">
                           <MarkdownView text={turn.reply} />
+                        </div>
+                      )}
+
+                      {/* Muse-style clickable source citation chips + Activity Details link */}
+                      {((turn.sources && turn.sources.length > 0) || turn.activity_id) && (
+                        <div className="chat-sources-footer" data-testid="chat-sources-footer">
+                          {turn.sources && turn.sources.length > 0 && (
+                            <div className="chat-source-chips-bar" data-testid="chat-source-chips">
+                              {turn.sources.slice(0, 6).map((src, sIdx) => (
+                                <a
+                                  key={`${src.url}-${sIdx}`}
+                                  href={src.url}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="chat-source-chip"
+                                  title={src.title}
+                                >
+                                  <IconGlobe size={11} />
+                                  <span className="chat-source-domain">{src.domain}</span>
+                                  <span className="chat-source-title">{src.title}</span>
+                                </a>
+                              ))}
+                            </div>
+                          )}
+                          {turn.activity_id && (
+                            <button
+                              type="button"
+                              className="chat-activity-detail-link"
+                              data-testid="chat-open-activity-detail-btn"
+                              onClick={() => onOpenActivityModal(turn.activity_id!)}
+                            >
+                              <IconSearch size={12} />
+                              <span>查看子智能体执行详情</span>
+                              <IconChevronRight size={12} />
+                            </button>
+                          )}
                         </div>
                       )}
 
@@ -1202,6 +1259,40 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                   </div>
                 )}
               </div>
+            </div>
+          </div>
+        )}
+
+        {/* Live Background Sub-Agent Worker Bar (Composer stays unlocked!) */}
+        {activeWorkers.length > 0 && (
+          <div className="live-worker-bar" data-testid="live-worker-bar">
+            <div className="live-worker-bar-left">
+              <span className="pulse-dot-inline" />
+              <span className="live-worker-label">
+                <strong>{activeWorkers[0].subagent_label}</strong> · {activeWorkers[0].title}
+              </span>
+              <span className="live-worker-sub">：{activeWorkers[0].current_subtitle}</span>
+              {activeWorkers.length > 1 && (
+                <span className="live-worker-extra">+{activeWorkers.length - 1} 个运行中</span>
+              )}
+            </div>
+            <div className="live-worker-bar-actions">
+              <button
+                type="button"
+                className="muse-btn sm subtle"
+                data-testid="live-worker-view-btn"
+                onClick={() => onOpenActivityModal(activeWorkers[0].activity_id)}
+              >
+                查看动态
+              </button>
+              <button
+                type="button"
+                className="muse-btn sm danger-ghost"
+                data-testid="live-worker-stop-btn"
+                onClick={() => void onStopWorker(activeWorkers[0].id)}
+              >
+                <IconStop size={11} /> 停止
+              </button>
             </div>
           </div>
         )}

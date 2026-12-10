@@ -14,7 +14,18 @@ export type UserEventType =
   | "dream_completed"
   | "tracking_updated"
   | "outbox_dispatched"
-  | "context_compacted";
+  | "context_compacted"
+  | "avatar_status"
+  | "activity_created"
+  | "activity_updated"
+  | "activity_completed"
+  | "worker_spawned"
+  | "worker_step"
+  | "worker_steered"
+  | "worker_completed"
+  | "worker_stopped"
+  | "worker_failed"
+  | "assistant_proactive_message";
 
 export interface UserEventEnvelope {
   id: number;

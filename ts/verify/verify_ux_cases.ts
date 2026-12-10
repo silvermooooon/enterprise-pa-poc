@@ -35,6 +35,8 @@ const SHOTS_DIR = path.join(DATA_DIR, "ux-verify-shots");
 const MAIN_SHOTS_DIR = "/Users/silver/orca/projects/enterprise-pa-poc/data/ux-verify-shots";
 const ORCA_SCRATCH_DIR =
   "/Users/silver/Library/Application Support/orca/chat-scratch/4182c08f9d80a9efff1df87b7b8790b8";
+const COORDINATOR_SCRATCH_DIR =
+  "/Users/silver/Library/Application Support/orca/agy-sessions/4182c08f9d80a9efff1df87b7b8790b8/brain/e3ffe6ff-6b5b-4ed1-8028-90a5f10e1eb4/scratch/chat-scratch";
 
 async function startTargetLoginApp(port: number): Promise<http.Server> {
   const srv = http.createServer(async (req, res) => {
@@ -319,7 +321,7 @@ class RealChromeDriver {
   async screenshot(filename: string): Promise<string> {
     const b64 = await this.cdp!.screenshotBase64();
     const buf = Buffer.from(b64, "base64");
-    for (const dir of new Set([SHOTS_DIR, MAIN_SHOTS_DIR, ORCA_SCRATCH_DIR])) {
+    for (const dir of new Set([SHOTS_DIR, MAIN_SHOTS_DIR, ORCA_SCRATCH_DIR, COORDINATOR_SCRATCH_DIR])) {
       try {
         fs.mkdirSync(dir, { recursive: true });
         fs.writeFileSync(path.join(dir, filename), buf);
@@ -1311,9 +1313,201 @@ async function main() {
       { headerHeights, tokBefore, tokAfter, compactBannerText },
     );
 
+    // =========================================================================
+    // CASE 11: Stage 8 Meta Muse Parity — Always-On Foreground Concierge +
+    //          Interactive Async Sub-Agent Worker + Lightweight web_search/web_fetch
+    //          + 2-Column Frosted Activity Details Modal
+    // =========================================================================
+    process.env.MOCK_WORKER_STEP_DELAY_MS = "1100";
+    process.env.WEB_SEARCH_PROVIDER = "mock";
+
+    // Switch back to a clean regular thread (create a fresh non-incognito thread so Case 11 chat view is crystal clear)
+    await chrome.eval(`(() => {
+      const side = document.querySelector('[data-testid="hatch-side-chats-panel-shell"]');
+      if (!side) {
+        const toggle = document.querySelector('[data-testid="hatch-chat-switcher"]');
+        if (toggle) toggle.click();
+      }
+    })()`);
+    await chrome.waitFor(`!!document.querySelector('[data-testid="hatch-chat-compose"]')`, 5000, "side-chats-open-c11");
+    await chrome.click('[data-testid="hatch-chat-compose"]');
+    await sleep(300);
+    // Close side chats drawer so full main chat + right Status Panel Activity tab shine cleanly at 1440x900
+    await chrome.eval(`(() => {
+      const side = document.querySelector('[data-testid="hatch-side-chats-panel-shell"]');
+      if (side) {
+        const toggle = document.querySelector('[data-testid="hatch-chat-switcher"]');
+        if (toggle) toggle.click();
+      }
+      const statusPanel = document.querySelector('[data-testid="hatch-status-panel"]');
+      if (!statusPanel) {
+        const agentPill = document.querySelector('[data-testid="hatch-header-agent-pill"]');
+        if (agentPill) agentPill.click();
+      }
+    })()`);
+    await chrome.waitFor(`!!document.querySelector('[data-testid="status-tab-activity"]')`, 5000, "status-panel-open-c11");
+    await chrome.click('[data-testid="status-tab-activity"]');
+    await sleep(250);
+
+    // Step 1: Send PoE2 prompt -> Foreground fast ack + Composer IMMEDIATELY unlocked while SUBAGENT 01 is running!
+    const poe2Prompt = "流放之路 2 里面 还能用流放之路 1 里抽到的 宠物升级卷轴吗  在最新的退款回调之后";
+    await chrome.fill('[data-testid="composer-input"]', poe2Prompt);
+    const fgSendStart = Date.now();
+    await chrome.click('[data-testid="composer-send-button"]');
+
+    await chrome.waitFor(
+      `document.querySelectorAll('[data-testid^="chat-turn-"]').length >= 1 && !!document.querySelector('[data-testid="composer-send-button"]') && !!document.querySelector('[data-testid="live-worker-bar"]') && !!document.querySelector('[data-activity-status="running"]')`,
+      8000,
+      "case11-foreground-ack-and-live-worker-running",
+    );
+    const fgAckUiMs = Date.now() - fgSendStart;
+
+    const liveState = await chrome.eval<{
+      hasLiveBar: boolean;
+      liveBarText: string;
+      hasRunningActivityRow: boolean;
+      heroStatusText: string;
+      composerUnlocked: boolean;
+    }>(`(() => {
+      const bar = document.querySelector('[data-testid="live-worker-bar"]');
+      const row = document.querySelector('[data-activity-status="running"]');
+      const hero = document.querySelector('[data-testid="status-hero-live-status"]');
+      const sendBtn = document.querySelector('[data-testid="composer-send-button"]');
+      return {
+        hasLiveBar: !!bar,
+        liveBarText: bar?.textContent ?? '',
+        hasRunningActivityRow: !!row,
+        heroStatusText: hero?.textContent ?? '',
+        composerUnlocked: !!sendBtn && !document.querySelector('[data-testid="hatch-streaming-turn"]'),
+      };
+    })()`);
+    runner.assert(
+      "case11_foreground_fast_ack_unlocks_composer_while_subagent_runs",
+      liveState.hasLiveBar && liveState.hasRunningActivityRow && liveState.composerUnlocked,
+      { fgAckUiMs, ...liveState },
+    );
+
+    // Step 2: Send mid-flight "怎么样了？" while SUBAGENT 01 is still running!
+    await chrome.fill('[data-testid="composer-input"]', "怎么样了？");
+    const midFlightStart = Date.now();
+    await chrome.click('[data-testid="composer-send-button"]');
+    await chrome.waitFor(
+      `document.querySelectorAll('[data-testid^="chat-turn-"]').length >= 2 && !!document.querySelector('[data-testid="composer-send-button"]')`,
+      6000,
+      "case11-midflight-progress-reply",
+    );
+    const midFlightUiMs = Date.now() - midFlightStart;
+
+    const midFlightCheck = await chrome.eval<{
+      turnsCount: number;
+      secondReply: string;
+      stillRunning: boolean;
+    }>(`(() => {
+      const turns = [...document.querySelectorAll('[data-testid^="chat-turn-"]')];
+      const second = turns[1]?.textContent ?? '';
+      return {
+        turnsCount: turns.length,
+        secondReply: second,
+        stillRunning: !!document.querySelector('[data-activity-status="running"]'),
+      };
+    })()`);
+
+    // Capture 2x Retina Screenshot 11: Unlocked chat + mid-flight "怎么样了？" + live running worker in right panel + live worker bar!
+    await sleep(150);
+    await chrome.screenshot("shot_11_foreground_worker_live.png");
+    runner.assert(
+      "case11_midflight_progress_reply_unblocked_while_worker_running",
+      midFlightCheck.turnsCount >= 2 && midFlightCheck.secondReply.includes("子智能体 01"),
+      { midFlightUiMs, ...midFlightCheck },
+    );
+
+    // Step 3: Wait for async completion -> proactive message with clickable source chips appears live without reload!
+    await chrome.waitFor(
+      `!!document.querySelector('[data-proactive="true"]') && !!document.querySelector('[data-testid="chat-source-chips"]') && !!document.querySelector('[data-activity-status="completed"]')`,
+      15_000,
+      "case11-proactive-completion-and-sources",
+    );
+    const completionCheck = await chrome.eval<{
+      proactiveText: string;
+      sourceChipsCount: number;
+      completedRowTitle: string;
+    }>(`(() => {
+      const pro = document.querySelector('[data-proactive="true"]');
+      const chips = document.querySelectorAll('[data-testid="chat-source-chips"] a');
+      const row = document.querySelector('[data-activity-status="completed"]');
+      return {
+        proactiveText: pro?.textContent ?? '',
+        sourceChipsCount: chips.length,
+        completedRowTitle: row?.textContent ?? '',
+      };
+    })()`);
+    runner.assert(
+      "case11_proactive_final_answer_and_source_chips_render_live",
+      completionCheck.proactiveText.includes("不能") &&
+        completionCheck.sourceChipsCount >= 2 &&
+        completionCheck.completedRowTitle.includes("查询流放之路 2 宠物卷轴"),
+      completionCheck,
+    );
+
+    // Step 4: Click completed Activity row -> 2-Column Frosted Activity Details Modal opens!
+    await chrome.click('[data-activity-status="completed"]');
+    await chrome.waitFor(
+      `!!document.querySelector('[data-testid="activity-details-modal"]') && !!document.querySelector('[data-testid="activity-modal-main-section"]') && !!document.querySelector('[data-testid="activity-modal-subagent-1"]')`,
+      6000,
+      "case11-activity-modal-opened",
+    );
+
+    const modalSummaryCheck = await chrome.eval<{
+      hasSummaryView: boolean;
+      summaryText: string;
+      webSearchSteps: number;
+      webFetchSteps: number;
+    }>(`(() => {
+      const sum = document.querySelector('[data-testid="activity-modal-summary-view"]');
+      return {
+        hasSummaryView: !!sum,
+        summaryText: sum?.textContent ?? '',
+        webSearchSteps: document.querySelectorAll('[data-step-kind="web_search"]').length,
+        webFetchSteps: document.querySelectorAll('[data-step-kind="web_fetch"]').length,
+      };
+    })()`);
+
+    // Click a web_search step in left timeline -> verify Muse-style Web Search Card renders cleanly!
+    await chrome.click('[data-step-kind="web_search"]');
+    await chrome.waitFor(
+      `!!document.querySelector('[data-testid="activity-modal-websearch-view"]')`,
+      5000,
+      "case11-activity-modal-websearch-view",
+    );
+    const webSearchCardCheck = await chrome.eval<{ text: string; sourceCards: number }>(`(() => {
+      const v = document.querySelector('[data-testid="activity-modal-websearch-view"]');
+      return {
+        text: v?.textContent ?? '',
+        sourceCards: v ? v.querySelectorAll('a.websearch-source-card').length : 0,
+      };
+    })()`);
+
+    await sleep(250);
+    await chrome.screenshot("shot_12_activity_modal_websearch.png");
+
+    // Verify Escape closes modal cleanly
+    await chrome.dispatchKey(null, "Escape");
+    await chrome.waitFor(`!document.querySelector('[data-testid="activity-details-modal"]')`, 5000, "case11-modal-closed");
+
+    runner.assert(
+      "case11_two_column_activity_details_modal_summary_and_websearch_card",
+      modalSummaryCheck.hasSummaryView &&
+        modalSummaryCheck.summaryText.includes("不能") &&
+        modalSummaryCheck.webSearchSteps >= 2 &&
+        modalSummaryCheck.webFetchSteps >= 1 &&
+        webSearchCardCheck.sourceCards >= 3 &&
+        webSearchCardCheck.text.includes("poe2.qq.com"),
+      { modalSummaryCheck, webSearchCardCheck },
+    );
+
     // Write UX Verification Report Markdown
     const reportMd = [
-      "# Meta Muse v15.1 Exact Parity — 10-Case Real-VM UX Verification Report",
+      "# Meta Muse v15.1 Exact Parity + Stage 8 Dual-Lane Workers — 11-Case Real-VM UX Verification Report",
       "",
       `- Generated at: ${new Date().toISOString()}`,
       `- Viewport: 1440×900 @ 2x Retina`,
@@ -1326,14 +1520,14 @@ async function main() {
       ...runner.assertions.map((a) => `- [${a.passed ? "x" : " "}] \`${a.name}\``),
       "",
     ].join("\n");
-    for (const dir of new Set([SHOTS_DIR, MAIN_SHOTS_DIR])) {
+    for (const dir of new Set([SHOTS_DIR, MAIN_SHOTS_DIR, COORDINATOR_SCRATCH_DIR])) {
       try {
         fs.mkdirSync(dir, { recursive: true });
         fs.writeFileSync(path.join(dir, "ux-verification-report.md"), reportMd);
       } catch {}
     }
 
-    runner.metrics.cases_passed = 10;
+    runner.metrics.cases_passed = 11;
     runner.metrics.screenshots = chrome.savedShots.map((p) => path.basename(p));
     runner.finish();
   } catch (err) {

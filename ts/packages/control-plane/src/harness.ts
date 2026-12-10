@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import path from "node:path";
 import { CDPClient, discoverPageTarget } from "./cdp-client.ts";
+import type { UserEventBus } from "./events.ts";
 import type { BrowserCellEndpoint, CDPProxyClient, SandboxdClient } from "./index.ts";
 import { AGENT_TOOLS, type ChatMessage, type LLMProvider, type LLMUsage } from "./llm.ts";
 import {
@@ -15,6 +16,8 @@ import {
 } from "./memory.ts";
 import type { ExternalScheduler } from "./scheduler.ts";
 import type { TrackingManager } from "./tracking.ts";
+import { webFetch, webSearch, type WebSearchResultItem } from "./websearch.ts";
+import type { ActivityRun, SubAgentWorker, WorkerManager, WorkerProfile } from "./workers.ts";
 
 export interface TurnToolTrace {
   tool: string;
@@ -54,7 +57,8 @@ export type TurnContentBlock =
       messages_compacted: number;
       summary: string;
     }
-  | { type: "outbox_notice"; source: string; title: string; message: string };
+  | { type: "outbox_notice"; source: string; title: string; message: string }
+  | { type: "worker_sources"; sources: WebSearchResultItem[]; activity_id?: string; worker_id?: string };
 
 export interface StructuredTurn {
   id: string;
@@ -74,6 +78,12 @@ export interface StructuredTurn {
   created_at: string;
   completed_at: string;
   aborted?: boolean;
+  stream_lane?: "main" | "subagent";
+  proactive?: boolean;
+  activity_id?: string;
+  worker_id?: string;
+  sources?: WebSearchResultItem[];
+  quick_replies?: string[];
 }
 
 export interface ThreadSummary {
@@ -167,13 +177,19 @@ export interface HarnessTelemetry {
 }
 
 const AGENT_SYSTEM_PROMPT = [
-  "You are an enterprise Personal Agent operating inside a dedicated, hardware-isolated Linux microVM for this user.",
-  "Operational guidelines:",
+  "You are Enterprise PA — an Always-On Foreground Concierge (Meta Muse dual-lane architecture) paired with asynchronous background Sub-Agent Workers (子智能体) and a dedicated hardware-isolated Linux microVM for this user.",
+  "",
+  "ALWAYS-ON FOREGROUND CONCIERGE RULES:",
+  "- DIRECT FAST REPLY (NO worker): For casual chat, greetings, pure knowledge/clarifications, memory read/write/search, progress checks ('怎么样了' / '查得如何' / '进度' -> call list_workers / get_worker_status and report live steps concisely), steering a running worker (steer_worker), or stopping a running worker (stop_worker) — answer directly in 1-3 crisp sentences.",
+  "- ASYNC BACKGROUND DELEGATION (spawn_worker): For ANY web search, latest news, game patch/announcement lookup, external info verification, or multi-step research — IMMEDIATELY call `spawn_worker({ title, goal, profile: 'research', initial_queries })`, reply in 1-2 crisp, natural conversational Chinese sentences acknowledging that you dispatched the background worker (and will push the summary as soon as it finishes), and END your turn immediately so the user stays completely unlocked!",
+  "- NEVER call `browser_navigate` for ordinary web searches, news, or static articles — background workers handle web lookups via fast lightweight `web_search` and `web_fetch` without launching Chromium.",
+  "",
+  "OPERATIONAL GUIDELINES (Workspace / Browser / Cron):",
   "- Use read_file, write_file, list_files, and shell_exec to inspect data, write and execute code or scripts (Node.js is available as `node`), and persist files under /home/agent/workspace.",
   "- Use create_space_preview to publish HTML dashboards or previews under /home/agent/spaces/<name>.html.",
   "- When asked to edit or append to an existing file, read it first with read_file and preserve all existing content and metrics.",
   "- If you are executing a triggered scheduled/background cron job, perform the requested action immediately using workspace tools—do NOT call schedule_task to re-schedule it.",
-  "- For browser tasks, use browser_navigate to open the requested URL and browser_snapshot to inspect the loaded page.",
+  "- For interactive browser tasks requiring login/SSO/MFA/visual takeover, use browser_navigate to open the requested URL and browser_snapshot to inspect the loaded page.",
   "- SECURITY POLICY: If browser_snapshot shows a Login form, SSO sign-in, password prompt, MFA/2FA prompt, or CAPTCHA, NEVER guess credentials or try to sign in yourself—immediately call request_human_takeover with a concise reason so the human user can complete authentication over the live VNC stream.",
   "- After human takeover completes (indicated by HUMAN_TAKEOVER_COMPLETED), call browser_snapshot to read the newly authenticated page and include the exact requested value verbatim in your final response.",
   "- Once all requested actions are complete, return a concise final summary with the requested values or file paths.",
@@ -264,6 +280,20 @@ export function describeToolStep(toolName: string, args: Record<string, unknown>
       return `创建目标 ${String(args.title ?? "")}`;
     case "goal_add_subgoal":
       return `添加子目标 ${String(args.title ?? "")}`;
+    case "spawn_worker":
+      return `派发后台子智能体：${String(args.title ?? "后台调研")}`;
+    case "list_workers":
+      return "查询后台子智能体实时进度";
+    case "get_worker_status":
+      return `查看子智能体状态 ${String(args.worker_id ?? "")}`;
+    case "steer_worker":
+      return `调整后台任务方向：${String(args.instruction ?? "").slice(0, 32)}`;
+    case "stop_worker":
+      return `停止后台子智能体 ${String(args.worker_id ?? "")}`;
+    case "web_search":
+      return `搜索网页：${String(args.query ?? "").slice(0, 36)}`;
+    case "web_fetch":
+      return `抓取网页正文：${String(args.url ?? "").slice(0, 40)}`;
     default:
       return `调用工具 ${toolName}`;
   }
@@ -305,6 +335,30 @@ function summarizeToolResult(toolName: string, resultStr: string): { ok: boolean
         };
       case "request_human_takeover":
         return { ok: true, summary: `已切换至 HUMAN_TAKEOVER：${String(parsed.reason ?? "")}` };
+      case "spawn_worker":
+        return {
+          ok: parsed.ok !== false,
+          summary: `已启动 ${String(parsed.subagent_label ?? "子智能体 01")} · ${String(parsed.title ?? "")}`,
+        };
+      case "list_workers": {
+        const count = Array.isArray(parsed.workers) ? parsed.workers.length : 0;
+        return { ok: true, summary: `查询到 ${count} 个后台任务` };
+      }
+      case "get_worker_status":
+        return { ok: true, summary: `${String(parsed.subagent_label ?? "子智能体")} · ${String(parsed.status ?? "")}` };
+      case "steer_worker":
+        return { ok: parsed.ok !== false, summary: "已实时同步转向指令" };
+      case "stop_worker":
+        return { ok: parsed.ok !== false, summary: "已停止后台子智能体" };
+      case "web_search": {
+        const n = Array.isArray(parsed.results) ? parsed.results.length : 0;
+        return { ok: parsed.ok !== false, summary: `找到 ${n} 个网页结果 (${String(parsed.provider ?? "web")})` };
+      }
+      case "web_fetch":
+        return {
+          ok: parsed.ok !== false,
+          summary: parsed.ok !== false ? `已读取 ${String(parsed.title ?? parsed.domain ?? "")}` : String(parsed.error ?? "fetch error"),
+        };
       default:
         return { ok: true, summary: resultStr.slice(0, 100) };
     }
@@ -350,6 +404,8 @@ export class AgentHarness {
   private initializedWorkspaces = new Set<string>();
   private telemetry = new Map<string, HarnessTelemetry>();
   public llm: LLMProvider;
+  private workerManager?: WorkerManager;
+  private eventBus?: UserEventBus;
 
   constructor(
     private readonly sandboxd: SandboxdClient,
@@ -358,8 +414,138 @@ export class AgentHarness {
     private readonly scheduler?: ExternalScheduler,
     public readonly memory?: MemoryManager,
     public readonly tracking?: TrackingManager,
+    eventBus?: UserEventBus,
   ) {
     this.llm = llm;
+    this.eventBus = eventBus;
+  }
+
+  setWorkerManager(wm: WorkerManager): void {
+    this.workerManager = wm;
+  }
+
+  setEventBus(bus: UserEventBus): void {
+    this.eventBus = bus;
+  }
+
+  async isSandboxRunning(userId: string): Promise<boolean> {
+    try {
+      const info = await this.sandboxd.getSandbox(userId);
+      return info.state === "RUNNING";
+    } catch {
+      return false;
+    }
+  }
+
+  async appendProactiveWorkerReply(
+    userId: string,
+    threadId: string,
+    worker: SubAgentWorker,
+    activity: ActivityRun,
+  ): Promise<StructuredTurn> {
+    const thread = this.getOrCreateThread(userId, threadId || "main");
+    const isIncognito = thread.incognito || Boolean(worker.incognito);
+    const now = new Date().toISOString();
+    const reply = worker.result_summary?.trim() || `后台任务「${worker.title}」已完成。`;
+    const sources = worker.sources ?? [];
+    const quickReplies = ["继续追问细节", "帮我整理成 Markdown 笔记"];
+    const blocks: TurnContentBlock[] = [{ type: "markdown", text: reply }];
+    if (sources.length > 0) {
+      blocks.push({
+        type: "worker_sources",
+        sources,
+        activity_id: activity.id,
+        worker_id: worker.id,
+      });
+    }
+
+    const turn: StructuredTurn = {
+      id: `proactive_${crypto.randomBytes(5).toString("hex")}`,
+      thread_id: thread.id,
+      user_id: userId,
+      user_prompt: "",
+      attachments: [],
+      steps: [],
+      reply,
+      artifacts: [],
+      blocks,
+      takeover_requested: false,
+      provider: this.llm.name,
+      model: this.llm.model,
+      api_mode: this.llm.apiMode,
+      created_at: now,
+      completed_at: now,
+      stream_lane: "main",
+      proactive: true,
+      activity_id: activity.id,
+      worker_id: worker.id,
+      sources,
+      quick_replies: quickReplies,
+    };
+
+    thread.turns.push(turn);
+    thread.history.push({ role: "assistant", content: reply });
+    thread.updated_at = now;
+
+    // Strictly respect Incognito isolation & Lazy MicroVM boot (never wake VM just to log an episode)
+    if (this.memory && !isIncognito && (await this.isSandboxRunning(userId))) {
+      await this.memory
+        .appendEpisode(userId, {
+          thread_id: thread.id,
+          incognito: false,
+          kind: "tool_verified",
+          salience: 0.65,
+          trust_tier: "verified_system",
+          tags: ["subagent-worker", worker.profile],
+          summary: `[${worker.subagent_label}] ${worker.title} -> ${reply.replace(/\s+/g, " ").slice(0, 180)}`,
+          raw_excerpt: `WORKER(${worker.title}): ${reply.slice(0, 360)}`,
+          tool_evidence: `sources=${sources.length}`,
+          verified: true,
+        })
+        .catch(() => {});
+    }
+
+    this.eventBus?.publish(userId, "assistant_proactive_message", {
+      thread_id: thread.id,
+      turn,
+      activity_id: activity.id,
+      worker_id: worker.id,
+      sources,
+      quick_replies: quickReplies,
+    });
+    this.eventBus?.publish(userId, "thread_updated", {
+      thread_id: thread.id,
+      turn_id: turn.id,
+      action: "proactive_worker_reply",
+      activity_id: activity.id,
+      worker_id: worker.id,
+    });
+
+    return turn;
+  }
+
+  async executeWorkerTool(
+    userId: string,
+    threadId: string,
+    incognito: boolean,
+    toolName: string,
+    args: Record<string, unknown>,
+  ): Promise<{ result: string; createdFile?: string }> {
+    let createdFile: string | undefined;
+    const spacesCreated: string[] = [];
+    const result = await this.executeTool(
+      userId,
+      threadId,
+      incognito,
+      toolName,
+      args,
+      spacesCreated,
+      (art) => {
+        createdFile = art.path;
+      },
+      () => {},
+    );
+    return { result, createdFile };
   }
 
   getIncognitoThreadIds(userId: string): Set<string> {
@@ -1112,7 +1298,9 @@ export class AgentHarness {
     const emit = (evt: TurnStreamEvent) => opts?.onEvent?.(evt);
     const createdAt = new Date().toISOString();
 
-    await this.ensureWorkspaceBootstrapped(userId, (msg) => emit({ event: "status", data: { message: msg } }));
+    // Stage 8 Lazy MicroVM Boot: DO NOT boot the user's MicroVM upfront!
+    // Pure chat, worker orchestration, and lightweight web_search/web_fetch never need a VM boot.
+    // VM-dependent tools lazily call ensureWorkspaceBootstrapped() inside executeTool().
 
     const thread = this.getOrCreateThread(userId, threadId);
     // Auto-compact working memory if token budget threshold is exceeded
@@ -1131,10 +1319,12 @@ export class AgentHarness {
         : prompt;
     activeHistory.push({ role: "user", content: promptWithAttachments });
 
-    // Load capped top-tier memory context dynamically for LLM calls (<= 200 lines / 25 KB)
-    const memoryContextBlock = this.memory
-      ? await this.memory.buildPromptMemoryContext(userId, thread.id, thread.incognito)
-      : "";
+    // Load capped top-tier memory context ONLY if VM is already running (zero eager VM boot!)
+    const vmAlreadyRunning = this.memory ? await this.isSandboxRunning(userId) : false;
+    const memoryContextBlock =
+      this.memory && vmAlreadyRunning
+        ? await this.memory.buildPromptMemoryContext(userId, thread.id, thread.incognito)
+        : "";
 
     // Auto-title Side Chat on first user message if it still has a generic default title
     if (!thread.is_main && thread.turns.length === 0 && /^(支线对话|子对话)/.test(thread.title) && prompt.trim()) {
@@ -1156,6 +1346,8 @@ export class AgentHarness {
     let apiMode: string | undefined = this.llm.apiMode;
     let takeoverRequested = false;
     let takeoverReason: string | undefined;
+    let spawnedActivityId: string | undefined;
+    let spawnedWorkerId: string | undefined;
     let finalReply = "";
     let aborted = false;
 
@@ -1256,6 +1448,13 @@ export class AgentHarness {
         );
         const durationMs = Date.now() - stepStart;
         const { ok, summary } = summarizeToolResult(tc.name, resultStr);
+        if (tc.name === "spawn_worker") {
+          try {
+            const parsedSpawn = JSON.parse(resultStr) as { activity_id?: string; worker_id?: string };
+            if (parsedSpawn.activity_id) spawnedActivityId = parsedSpawn.activity_id;
+            if (parsedSpawn.worker_id) spawnedWorkerId = parsedSpawn.worker_id;
+          } catch {}
+        }
 
         const stepObj: TurnStep = {
           step_id: stepId,
@@ -1318,6 +1517,9 @@ export class AgentHarness {
       api_mode: apiMode,
       created_at: createdAt,
       completed_at: completedAt,
+      stream_lane: "main",
+      ...(spawnedActivityId ? { activity_id: spawnedActivityId } : {}),
+      ...(spawnedWorkerId ? { worker_id: spawnedWorkerId } : {}),
       ...(aborted ? { aborted: true } : {}),
     };
 
@@ -1334,8 +1536,8 @@ export class AgentHarness {
     thread.turns.push(structuredTurn);
     thread.updated_at = completedAt;
 
-    // Append episodic trace for Dreaming replay — STRICTLY SKIPPED for Incognito threads!
-    if (this.memory && !thread.incognito && !aborted) {
+    // Append episodic trace for Dreaming replay — STRICTLY SKIPPED for Incognito threads & COLD VMs (lazy boot)!
+    if (this.memory && !thread.incognito && !aborted && (await this.isSandboxRunning(userId))) {
       const toolSummary = steps.length > 0 ? steps.map((s) => `${s.tool}:${s.summary}`).join("; ").slice(0, 260) : undefined;
       await this.memory
         .appendEpisode(userId, {
@@ -1388,7 +1590,121 @@ export class AgentHarness {
     onTakeover: (reason: string) => void,
   ): Promise<string> {
     try {
+      // Lazy MicroVM Boot: ONLY boot/resume the MicroVM when a VM-dependent tool is actually invoked!
+      const VM_TOOLS = new Set([
+        "shell_exec",
+        "read_file",
+        "write_file",
+        "list_files",
+        "create_space_preview",
+        "browser_navigate",
+        "browser_snapshot",
+        "browser_click",
+        "browser_type",
+        "memory_read",
+        "memory_write",
+        "memory_search",
+        "memory_tag_salience",
+        "memory_forget",
+      ]);
+      if (VM_TOOLS.has(toolName)) {
+        await this.ensureWorkspaceBootstrapped(userId);
+      }
+
       switch (toolName) {
+        case "spawn_worker": {
+          if (!this.workerManager) return JSON.stringify({ ok: false, error: "worker manager not configured" });
+          const { worker, activity } = this.workerManager.spawnWorker({
+            userId,
+            threadId,
+            incognito,
+            title: String(args.title ?? "后台调研任务"),
+            goal: String(args.goal ?? args.title ?? ""),
+            profile: (args.profile as WorkerProfile | undefined) ?? "research",
+            initialQueries: Array.isArray(args.initial_queries) ? args.initial_queries.map(String) : undefined,
+          });
+          return JSON.stringify({
+            ok: true,
+            worker_id: worker.id,
+            activity_id: activity.id,
+            subagent_label: worker.subagent_label,
+            title: worker.title,
+            status: worker.status,
+          });
+        }
+        case "list_workers": {
+          if (!this.workerManager) return JSON.stringify({ workers: [] });
+          const includeCompleted = Boolean(args.include_completed);
+          const list = this.workerManager.listWorkers(userId, { includeCompleted });
+          const nowMs = Date.now();
+          return JSON.stringify({
+            workers: list.map((w) => ({
+              id: w.id,
+              activity_id: w.activity_id,
+              subagent_label: w.subagent_label,
+              title: w.title,
+              status: w.status,
+              current_subtitle: w.current_subtitle,
+              steps_count: w.steps.length,
+              recent_steps: w.steps.slice(-3).map((s) => s.title),
+              sources_count: w.sources.length,
+              elapsed_seconds: Math.max(0, Math.round((nowMs - new Date(w.started_at).getTime()) / 1000)),
+            })),
+          });
+        }
+        case "get_worker_status": {
+          if (!this.workerManager) return JSON.stringify({ error: "worker manager not configured" });
+          const w = this.workerManager.getWorkerForUser(userId, String(args.worker_id ?? ""));
+          if (!w) return JSON.stringify({ error: `Worker ${String(args.worker_id ?? "")} not found` });
+          return JSON.stringify(w);
+        }
+        case "steer_worker": {
+          if (!this.workerManager) return JSON.stringify({ error: "worker manager not configured" });
+          const res = this.workerManager.steerWorker(
+            userId,
+            String(args.worker_id ?? ""),
+            String(args.instruction ?? ""),
+          );
+          return JSON.stringify({
+            ok: true,
+            worker_id: res.worker.id,
+            activity_id: res.activity.id,
+            status: res.worker.status,
+            current_subtitle: res.worker.current_subtitle,
+          });
+        }
+        case "stop_worker": {
+          if (!this.workerManager) return JSON.stringify({ error: "worker manager not configured" });
+          const res = this.workerManager.stopWorker(
+            userId,
+            String(args.worker_id ?? ""),
+            args.reason ? String(args.reason) : undefined,
+          );
+          return JSON.stringify({
+            ok: true,
+            worker_id: res.worker.id,
+            activity_id: res.activity.id,
+            status: res.worker.status,
+          });
+        }
+        case "web_search": {
+          const sr = await webSearch({
+            query: String(args.query ?? ""),
+            max_results: typeof args.max_results === "number" ? args.max_results : 6,
+            freshness: args.freshness ? String(args.freshness) : undefined,
+            language: args.language ? String(args.language) : undefined,
+            defaultMode: this.llm.name === "mock" ? "mock" : "auto",
+          });
+          return JSON.stringify(sr);
+        }
+        case "web_fetch": {
+          const fr = await webFetch({
+            url: String(args.url ?? ""),
+            max_chars: typeof args.max_chars === "number" ? args.max_chars : 12_000,
+            defaultMode: this.llm.name === "mock" ? "mock" : "auto",
+          });
+          return JSON.stringify(fr);
+        }
         case "shell_exec": {
           const res = await this.sandboxd.exec(userId, {
             shell: true,

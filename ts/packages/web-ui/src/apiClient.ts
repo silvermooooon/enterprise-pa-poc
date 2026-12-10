@@ -161,6 +161,115 @@ export interface RuntimeSettings {
   has_api_key: boolean;
 }
 
+export interface WebSearchResultItem {
+  title: string;
+  url: string;
+  domain: string;
+  snippet: string;
+  published_at?: string;
+}
+
+export type ActivityStatus = "running" | "completed" | "stopped" | "failed";
+export type WorkerProfile = "research" | "sandbox" | "browser" | "general";
+export type WorkerStepKind =
+  | "web_search"
+  | "web_fetch"
+  | "sandbox_exec"
+  | "egress_fetch"
+  | "browser"
+  | "memory"
+  | "thinking"
+  | "steered"
+  | "stopped";
+
+export interface ActivityStep {
+  id: string;
+  kind: "started" | "spawn_worker" | "steered" | "stopped" | "completed" | "failed";
+  status: "running" | "completed" | "failed" | "stopped";
+  title: string;
+  subtitle?: string;
+  detail?: string;
+  worker_id?: string;
+  timestamp: string;
+}
+
+export interface FetchedPageSummary {
+  title: string;
+  domain: string;
+  url: string;
+  final_url: string;
+  fetched_at: string;
+  total_lines: number;
+  excerpt: string;
+}
+
+export interface WorkerStep {
+  id: string;
+  kind: WorkerStepKind;
+  status: "running" | "completed" | "failed";
+  title: string;
+  subtitle?: string;
+  detail?: string;
+  query?: string;
+  url?: string;
+  sources?: WebSearchResultItem[];
+  fetched_page?: FetchedPageSummary;
+  latency_ms?: number;
+  started_at: string;
+  completed_at?: string;
+}
+
+export interface SubAgentWorker {
+  id: string;
+  activity_id: string;
+  user_id: string;
+  thread_id: string;
+  incognito?: boolean;
+  subagent_index: number;
+  subagent_label: string;
+  title: string;
+  goal: string;
+  profile: WorkerProfile;
+  status: ActivityStatus;
+  current_subtitle: string;
+  steps: WorkerStep[];
+  steering_queue: string[];
+  sources: WebSearchResultItem[];
+  result_summary?: string;
+  error?: string;
+  started_at: string;
+  updated_at: string;
+  completed_at?: string;
+}
+
+export interface ActivityRunWithSubagents {
+  id: string;
+  user_id: string;
+  thread_id: string;
+  incognito?: boolean;
+  title: string;
+  subtitle: string;
+  status: ActivityStatus;
+  created_at: string;
+  updated_at: string;
+  completed_at?: string;
+  main_steps: ActivityStep[];
+  worker_ids: string[];
+  summary?: string;
+  sources?: WebSearchResultItem[];
+  created_files?: string[];
+  subagents: SubAgentWorker[];
+}
+
+export interface AvatarStatusState {
+  state: "idle" | "working";
+  label: string;
+  subtitle?: string;
+  activity_id?: string;
+  worker_id?: string;
+  active_workers_count: number;
+}
+
 export interface OverviewResponse {
   api_version: string;
   client_type: string;
@@ -174,6 +283,8 @@ export interface OverviewResponse {
   browser_state: BrowserState | null;
   active_browser_task?: BrowserTaskInfo | null;
   browser_tasks?: BrowserTaskInfo[];
+  avatar_status?: AvatarStatusState;
+  active_workers?: SubAgentWorker[];
   vnc_ws_url: string | null;
 }
 
@@ -235,7 +346,8 @@ export type TurnContentBlock =
       messages_compacted: number;
       summary: string;
     }
-  | { type: "outbox_notice"; source: string; title: string; message: string };
+  | { type: "outbox_notice"; source: string; title: string; message: string }
+  | { type: "worker_sources"; sources: WebSearchResultItem[]; activity_id?: string; worker_id?: string };
 
 export interface MistakeCorrectionRecord {
   path: string;
@@ -395,6 +507,12 @@ export interface StructuredTurn {
   created_at: string;
   completed_at: string;
   aborted?: boolean;
+  stream_lane?: "main" | "subagent";
+  proactive?: boolean;
+  activity_id?: string;
+  worker_id?: string;
+  sources?: WebSearchResultItem[];
+  quick_replies?: string[];
 }
 
 export interface DirEntry {
@@ -917,6 +1035,62 @@ export const apiClient = {
     });
   },
 
+  // Stage 8: Interactive Async Sub-Agent Workers & Activity Runs
+  listActivities(
+    userId: string,
+    limit = 50,
+  ): Promise<{ activities: ActivityRunWithSubagents[]; avatar_status: AvatarStatusState }> {
+    return reqJson(`/api/v1/users/${encodeURIComponent(userId)}/activities?limit=${limit}`);
+  },
+
+  getActivity(userId: string, activityId: string): Promise<ActivityRunWithSubagents> {
+    return reqJson(
+      `/api/v1/users/${encodeURIComponent(userId)}/activities/${encodeURIComponent(activityId)}`,
+    );
+  },
+
+  listWorkers(
+    userId: string,
+    status?: ActivityStatus,
+  ): Promise<{ workers: SubAgentWorker[]; avatar_status: AvatarStatusState }> {
+    const q = status ? `?status=${encodeURIComponent(status)}` : "";
+    return reqJson(`/api/v1/users/${encodeURIComponent(userId)}/workers${q}`);
+  },
+
+  getWorker(userId: string, workerId: string): Promise<SubAgentWorker> {
+    return reqJson(
+      `/api/v1/users/${encodeURIComponent(userId)}/workers/${encodeURIComponent(workerId)}`,
+    );
+  },
+
+  steerWorker(
+    userId: string,
+    workerId: string,
+    instruction: string,
+  ): Promise<{ ok: boolean; worker: SubAgentWorker; activity: ActivityRunWithSubagents }> {
+    return reqJson(
+      `/api/v1/users/${encodeURIComponent(userId)}/workers/${encodeURIComponent(workerId)}/steer`,
+      {
+        method: "POST",
+        body: JSON.stringify({ instruction }),
+      },
+    );
+  },
+
+  stopWorker(
+    userId: string,
+    workerId: string,
+    reason?: string,
+  ): Promise<{ ok: boolean; worker: SubAgentWorker; activity: ActivityRunWithSubagents }> {
+    return reqJson(
+      `/api/v1/users/${encodeURIComponent(userId)}/workers/${encodeURIComponent(workerId)}/stop`,
+      {
+        method: "POST",
+        body: JSON.stringify(reason ? { reason } : {}),
+      },
+    );
+  },
+
   subscribeUserEvents(
     userId: string,
     onEvent: (eventType: string, payload: Record<string, unknown>) => void,
@@ -940,6 +1114,17 @@ export const apiClient = {
       "tracking_updated",
       "outbox_dispatched",
       "context_compacted",
+      "avatar_status",
+      "activity_created",
+      "activity_updated",
+      "activity_completed",
+      "worker_spawned",
+      "worker_step",
+      "worker_steered",
+      "worker_completed",
+      "worker_stopped",
+      "worker_failed",
+      "assistant_proactive_message",
     ];
     const listeners = types.map((t) => {
       const fn = (ev: MessageEvent) => {

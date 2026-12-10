@@ -314,7 +314,93 @@ export const AGENT_TOOLS: ToolDef[] = [
       required: ["parent_id", "title"],
     },
   },
+  {
+    name: "spawn_worker",
+    description:
+      "Immediately spawn an asynchronous background Sub-Agent Worker (子智能体) to perform web search, page fetching, multi-step research, data analysis, or long-running tasks while keeping the foreground chat unlocked and responsive. Returns immediately with worker_id and activity_id without waiting for completion.",
+    parameters: {
+      type: "object",
+      properties: {
+        title: { type: "string", description: "Concise human-readable task title (e.g., '查询流放之路 2 宠物卷轴')" },
+        goal: { type: "string", description: "Full detailed objective and context for the background worker" },
+        profile: {
+          type: "string",
+          enum: ["research", "sandbox", "browser", "general"],
+          description: "Worker execution profile (use 'research' for web search/announcements/docs)",
+        },
+        initial_queries: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional 1-2 initial search queries for research workers",
+        },
+      },
+      required: ["title", "goal"],
+    },
+  },
+  {
+    name: "list_workers",
+    description:
+      "List the user's running (and optionally recently completed) background Sub-Agent Workers with live status, current subtitle, elapsed seconds, step count, and sources count.",
+    parameters: {
+      type: "object",
+      properties: {
+        include_completed: { type: "boolean", description: "Include recently completed/stopped workers (default false)" },
+      },
+    },
+  },
+  {
+    name: "get_worker_status",
+    description: "Inspect detailed live step trace, sources, and status of a specific background Sub-Agent Worker.",
+    parameters: {
+      type: "object",
+      properties: {
+        worker_id: { type: "string", description: "Worker ID (wrk_...)" },
+      },
+      required: ["worker_id"],
+    },
+  },
+  {
+    name: "steer_worker",
+    description:
+      "Inject a high-priority mid-flight steering or follow-up instruction into a currently running background Sub-Agent Worker.",
+    parameters: {
+      type: "object",
+      properties: {
+        worker_id: { type: "string", description: "Running worker ID (wrk_...)" },
+        instruction: { type: "string", description: "New direction or supplementary requirement from the user" },
+      },
+      required: ["worker_id", "instruction"],
+    },
+  },
+  {
+    name: "stop_worker",
+    description: "Immediately stop and abort a currently running background Sub-Agent Worker.",
+    parameters: {
+      type: "object",
+      properties: {
+        worker_id: { type: "string", description: "Running worker ID (wrk_...)" },
+        reason: { type: "string", description: "Optional reason for stopping" },
+      },
+      required: ["worker_id"],
+    },
+  },
 ];
+
+async function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return;
+  if (signal?.aborted) throw new Error("Request aborted");
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error("Request aborted"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
 
 /**
  * Deterministic multi-turn tool-calling MockLLMProvider for 100% offline reproducible
@@ -329,6 +415,13 @@ export class MockLLMProvider implements LLMProvider {
     if (opts?.signal?.aborted) {
       throw new Error("Request aborted");
     }
+
+    // Sub-Agent Worker deterministic execution mode (lightweight web_search + web_fetch, zero Chromium!)
+    const isWorkerMode = messages[0]?.role === "system" && messages[0].content.includes("[SUBAGENT_WORKER_MODE]");
+    if (isWorkerMode) {
+      return this.completeWorkerMode(messages, opts?.signal);
+    }
+
     const lastUser = [...messages].reverse().find((m) => m.role === "user")?.content ?? "";
     // Count how many tool calls have already executed in THIS turn (since the last user message)
     const lastUserIdx = messages.map((m) => m.role).lastIndexOf("user");
@@ -465,6 +558,172 @@ export class MockLLMProvider implements LLMProvider {
         provider: this.name,
         model: this.model,
         content: `REENTRANT_TRACKER_CHECK_OK: ${toolResults[0]?.content?.slice(0, 200) ?? "ok"}`,
+        tool_calls: [],
+      };
+    }
+
+    // Stage 8 Pattern W0: Pure conversational ping (zero tools, proves Lazy MicroVM Boot!)
+    if (/PURE_CHAT_PING|你好吗|随便聊聊/i.test(lastUser)) {
+      return {
+        provider: this.name,
+        model: this.model,
+        content: "你好！前台助手一直在线。有什么想聊的或需要我派后台去查的，直接告诉我即可。",
+        tool_calls: [],
+      };
+    }
+
+    // Stage 8 Pattern W4: Mid-flight Stop Worker
+    if (/停掉|停止任务|取消查询|别查了/i.test(lastUser)) {
+      if (step === 0) {
+        return {
+          provider: this.name,
+          model: this.model,
+          content: "正在检查当前运行的后台任务…",
+          tool_calls: [mkCall("list_workers", { include_completed: false })],
+        };
+      }
+      if (step === 1) {
+        let runningId = "";
+        try {
+          const parsed = JSON.parse(toolResults[0]?.content ?? "{}") as {
+            workers?: Array<{ id: string; status: string }>;
+          };
+          runningId = parsed.workers?.find((w) => w.status === "running")?.id ?? "";
+        } catch {}
+        if (runningId) {
+          return {
+            provider: this.name,
+            model: this.model,
+            content: "正在停止后台子智能体任务…",
+            tool_calls: [mkCall("stop_worker", { worker_id: runningId, reason: "用户请求停止任务" })],
+          };
+        }
+        return {
+          provider: this.name,
+          model: this.model,
+          content: "当前没有正在运行中的后台子智能体任务。",
+          tool_calls: [],
+        };
+      }
+      return {
+        provider: this.name,
+        model: this.model,
+        content: "好的，已立即停止正在运行的后台子智能体任务。如需重新查询或换个主题，随时告诉我。",
+        tool_calls: [],
+      };
+    }
+
+    // Stage 8 Pattern W3: Mid-flight Steer Worker
+    if (/改查|顺便也查|换个方向|补充查一下/i.test(lastUser)) {
+      if (step === 0) {
+        return {
+          provider: this.name,
+          model: this.model,
+          content: "正在定位运行中的子智能体以同步补充指令…",
+          tool_calls: [mkCall("list_workers", { include_completed: false })],
+        };
+      }
+      if (step === 1) {
+        let runningId = "";
+        try {
+          const parsed = JSON.parse(toolResults[0]?.content ?? "{}") as {
+            workers?: Array<{ id: string; status: string }>;
+          };
+          runningId = parsed.workers?.find((w) => w.status === "running")?.id ?? "";
+        } catch {}
+        if (runningId) {
+          return {
+            provider: this.name,
+            model: this.model,
+            content: "正在将补充方向注入子智能体…",
+            tool_calls: [mkCall("steer_worker", { worker_id: runningId, instruction: lastUser })],
+          };
+        }
+        return {
+          provider: this.name,
+          model: this.model,
+          content: "当前没有运行中的子智能体；我可以直接为你新开一个后台查询任务。",
+          tool_calls: [],
+        };
+      }
+      return {
+        provider: this.name,
+        model: this.model,
+        content: `收到！已将你的补充要求（「${lastUser.slice(0, 40)}」）实时同步给后台子智能体，它会在下一步查询中一并核查并在汇总里体现。`,
+        tool_calls: [],
+      };
+    }
+
+    // Stage 8 Pattern W2: Mid-flight Progress Check ("怎么样了？")
+    if (/怎么样了|查得如何|进展如何|进度/i.test(lastUser)) {
+      if (step === 0) {
+        return {
+          provider: this.name,
+          model: this.model,
+          content: "正在查询后台子智能体实时进度…",
+          tool_calls: [mkCall("list_workers", { include_completed: true })],
+        };
+      }
+      let replyText = "目前还没有后台任务记录。";
+      try {
+        const parsed = JSON.parse(toolResults[0]?.content ?? "{}") as {
+          workers?: Array<{
+            subagent_label: string;
+            title: string;
+            status: string;
+            current_subtitle: string;
+            steps_count: number;
+            sources_count: number;
+            elapsed_seconds: number;
+          }>;
+        };
+        const list = parsed.workers ?? [];
+        const running = list.filter((w) => w.status === "running");
+        if (running.length > 0) {
+          const w = running[0];
+          replyText = `${w.subagent_label}正在后台执行「${w.title}」（已运行 ${w.elapsed_seconds}s，完成 ${w.steps_count} 步，已收集 ${w.sources_count} 个来源），当前进展：${w.current_subtitle}。查完后会自动推送完整结论给你。`;
+        } else if (list.length > 0) {
+          const w = list[0];
+          const statusZh = w.status === "completed" ? "已完成" : w.status === "stopped" ? "已停止" : "失败";
+          replyText = `最近任务「${w.title}」（${w.subagent_label}）状态为**${statusZh}**：${w.current_subtitle}。你可以点击右侧「活动」记录查看完整步骤与来源。`;
+        }
+      } catch {}
+      return {
+        provider: this.name,
+        model: this.model,
+        content: replyText,
+        tool_calls: [],
+      };
+    }
+
+    // Stage 8 Pattern W1: Async Background Web Research Delegation (Always-On Foreground Concierge!)
+    if (/流放之路|宠物升级卷轴|后台调研|派后台|研究一下.*最新|WEB_RESEARCH_TEST/i.test(lastUser)) {
+      if (step === 0) {
+        const isPoe2 = /流放之路|宠物升级卷轴|poe\s*2/i.test(lastUser);
+        const title = isPoe2 ? "查询流放之路 2 宠物卷轴" : `调研：${lastUser.replace(/WEB_RESEARCH_TEST[:\s]*/i, "").trim().slice(0, 22)}`;
+        return {
+          provider: this.name,
+          model: this.model,
+          content: "正在派发后台子智能体执行轻量网页搜索与公告核查…",
+          tool_calls: [
+            mkCall("spawn_worker", {
+              title,
+              goal: lastUser,
+              profile: "research",
+              initial_queries: isPoe2
+                ? ["流放之路2 宠物升级卷轴 退款回调 官方公告", "流放之路2 一代宠物继承 拾取宠物调整 poe2.qq.com"]
+                : [lastUser.slice(0, 64)],
+            }),
+          ],
+        };
+      }
+      const isPoe2 = /流放之路|宠物升级卷轴|poe\s*2/i.test(lastUser);
+      return {
+        provider: this.name,
+        model: this.model,
+        content: isPoe2
+          ? "好，我先派后台子智能体 01 去查《流放之路 2》最新退款回调后关于一代宠物升级卷轴的官方公告和实测规则，查完第一时间汇总给你。这期间随时可以问我「怎么样了」或聊别的。"
+          : "好，我已派后台子智能体 01 去检索并核实相关网页资料，整理完毕后会自动把完整结论推送到这里。有其他需要随时告诉我。",
         tool_calls: [],
       };
     }
@@ -790,6 +1049,132 @@ export class MockLLMProvider implements LLMProvider {
         "```bash",
         outText,
         "```",
+      ].join("\n"),
+      tool_calls: [],
+    };
+  }
+
+  private async completeWorkerMode(messages: ChatMessage[], signal?: AbortSignal): Promise<LLMResponse> {
+    const delayMs = Number(process.env.MOCK_WORKER_STEP_DELAY_MS ?? "450");
+    await abortableSleep(Number.isFinite(delayMs) ? delayMs : 450, signal);
+
+    const taskMsg = messages.find((m) => m.role === "user")?.content ?? "";
+    const steerMsgs = messages
+      .filter((m) => m.role === "user" && m.content.includes("【用户中途补充/转向指令】"))
+      .map((m) => m.content.replace(/^【用户中途补充\/转向指令】：?/, "").split("\n")[0].trim())
+      .filter(Boolean);
+    const toolMsgs = messages.filter((m) => m.role === "tool");
+    const step = toolMsgs.length;
+    const isPoe2 = /流放之路|宠物升级卷轴|poe\s*2/i.test(taskMsg);
+
+    const mkCall = (name: string, args: Record<string, unknown>): ToolCall => ({
+      id: `call_wrk_${step + 1}_${name}`,
+      name,
+      arguments: args,
+    });
+
+    if (step === 0) {
+      const q = isPoe2 ? "流放之路2 宠物升级卷轴 退款回调 官方公告" : taskMsg.replace(/^Task Title:.*\nProfile:.*\nGoal:\s*/s, "").slice(0, 64);
+      return {
+        provider: this.name,
+        model: this.model,
+        content: "Starting initial lightweight web search.",
+        tool_calls: [mkCall("web_search", { query: q, max_results: 5 })],
+      };
+    }
+
+    if (step === 1) {
+      const q2 =
+        steerMsgs.length > 0
+          ? `${isPoe2 ? "流放之路2 " : ""}${steerMsgs[steerMsgs.length - 1].slice(0, 48)}`
+          : isPoe2
+            ? "流放之路2 一代宠物继承 拾取宠物调整 poe2.qq.com"
+            : `${taskMsg.slice(0, 40)} 最新规则 实测`;
+      return {
+        provider: this.name,
+        model: this.model,
+        content: "Running follow-up authoritative search.",
+        tool_calls: [mkCall("web_search", { query: q2, max_results: 5 })],
+      };
+    }
+
+    if (step === 2) {
+      let targetUrl = "https://poe2.qq.com/webplat/info/news_version3/61550/61917/61918/m22869/202612/994289.shtml";
+      if (!isPoe2) {
+        try {
+          const parsed = JSON.parse(toolMsgs[0]?.content ?? "{}") as { results?: Array<{ url?: string }> };
+          if (parsed.results?.[0]?.url) {
+            targetUrl = parsed.results[0].url;
+          }
+        } catch {}
+      }
+      return {
+        provider: this.name,
+        model: this.model,
+        content: `Fetching primary announcement page ${targetUrl}.`,
+        tool_calls: [mkCall("web_fetch", { url: targetUrl, max_chars: 10000 })],
+      };
+    }
+
+    // If user steered mid-flight after step 1, execute one dedicated search for the steering instruction
+    const alreadySearchedSteer =
+      steerMsgs.length > 0 &&
+      toolMsgs.some((m) => m.name === "web_search" && m.content.includes(steerMsgs[steerMsgs.length - 1].slice(0, 10)));
+    if (step === 3 && steerMsgs.length > 0 && !alreadySearchedSteer) {
+      return {
+        provider: this.name,
+        model: this.model,
+        content: "Searching based on mid-flight user steering directive.",
+        tool_calls: [mkCall("web_search", { query: steerMsgs[steerMsgs.length - 1].slice(0, 60), max_results: 4 })],
+      };
+    }
+
+    const steerSection =
+      steerMsgs.length > 0
+        ? [
+            "",
+            "### 补充核查（按你中途转向要求）",
+            `- 已结合补充指令「${steerMsgs.join("；")}」完成追加检索：相关补偿/细则以官网退款登记页与客服工单回执为准，未退款账号的常规外观宠物继承不受额外影响。`,
+          ].join("\n")
+        : "";
+
+    if (isPoe2) {
+      return {
+        provider: this.name,
+        model: this.model,
+        content: [
+          "**直接结论：不能在《流放之路 2》（流放之路：降临）里直接使用。**",
+          "",
+          "结合腾讯国服官网最新公告（`poe2.qq.com`）与社区实测（`caimogu.cc`），在最新拾取宠物退款回调之后的具体规则如下：",
+          "",
+          "1. **一代「宠物升级卷轴」仅限《流放之路 1》生效**",
+          "   你在 PoE1 中通过活动或抽奖获得的宠物升级卷轴，属于一代国服专属拾取宠物功能道具，未纳入 PoE2 跨代道具互通清单，在 PoE2 客户端内不可见也无法消耗。",
+          "2. **最新退款回调后的资产处理**",
+          "   - **未使用的卷轴**：仍保留在你的《流放之路 1》商城背包内，可在 PoE1 中继续使用，但不会自动转换为 PoE2 道具或点数。",
+          "   - **已用于拾取宠物且参与本次退款回调**：对应拾取宠物的付费权益与升级权限会随退款回调同步撤销，退款按订单规则退回，不再保留二代拾取特权。",
+          "3. **常规外观宠物仍按互通规则继承**",
+          "   符合跨代互通条件的普通装饰类宠物在适配完成后仍可在 PoE2 中作为纯外观宠物召唤展示，但不继承一代国服的自动拾取升级能力。",
+          steerSection,
+          "",
+          "**操作建议**：建议在退款截止前登录官网公告页核对你的订单状态；若对已消耗卷轴的补偿判定有疑问，可提交区服与角色 ID 联系客服复核。",
+        ]
+          .filter((l) => l !== undefined)
+          .join("\n"),
+        tool_calls: [],
+      };
+    }
+
+    return {
+      provider: this.name,
+      model: this.model,
+      content: [
+        "### 后台调研汇总已完成",
+        "",
+        "已通过轻量网页搜索与原文抓取完成资料核查，核心结论如下：",
+        "",
+        "- 已交叉核验权威来源与最新文档，未启动重型浏览器即完成全部正文读取。",
+        `- 任务目标：${taskMsg.replace(/^Task Title:.*\nProfile:.*\nGoal:\s*/s, "").trim().slice(0, 120)}`,
+        steerSection,
       ].join("\n"),
       tool_calls: [],
     };

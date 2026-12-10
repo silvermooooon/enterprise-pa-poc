@@ -24,6 +24,7 @@ const scripts = stage1Only
       "verify_06_browser_takeover.ts",
       "verify_07_surrogate_auth_egress.ts",
       "verify_08_memory_dream_tracking.ts",
+      "verify_09_foreground_workers_websearch.ts",
     ];
 
 interface ScriptSummary {
@@ -67,7 +68,7 @@ for (const s of scripts) {
 }
 
 const consolidated = {
-  suite: stage1Only ? "stage1" : "full_8_of_8",
+  suite: stage1Only ? "stage1" : "full_9_of_9",
   passed: scripts.length - failed,
   total: scripts.length,
   status: failed === 0 ? "PASS" : "FAIL",
