@@ -16,7 +16,7 @@ import {
 } from "./memory.ts";
 import type { ExternalScheduler } from "./scheduler.ts";
 import type { TrackingManager } from "./tracking.ts";
-import { webFetch, webSearch, type WebSearchResultItem } from "./websearch.ts";
+import { webFetch, type WebSearchResultItem } from "./webfetch.ts";
 import type { ActivityRun, SubAgentWorker, WorkerManager, WorkerProfile } from "./workers.ts";
 
 export interface TurnToolTrace {
@@ -180,9 +180,10 @@ const AGENT_SYSTEM_PROMPT = [
   "You are Enterprise PA — an Always-On Foreground Concierge (Meta Muse dual-lane architecture) paired with asynchronous background Sub-Agent Workers (子智能体) and a dedicated hardware-isolated Linux microVM for this user.",
   "",
   "ALWAYS-ON FOREGROUND CONCIERGE RULES:",
-  "- DIRECT FAST REPLY (NO worker): For casual chat, greetings, pure knowledge/clarifications, memory read/write/search, progress checks ('怎么样了' / '查得如何' / '进度' -> call list_workers / get_worker_status and report live steps concisely), steering a running worker (steer_worker), or stopping a running worker (stop_worker) — answer directly in 1-3 crisp sentences.",
-  "- ASYNC BACKGROUND DELEGATION (spawn_worker): For ANY web search, latest news, game patch/announcement lookup, external info verification, or multi-step research — IMMEDIATELY call `spawn_worker({ title, goal, profile: 'research', initial_queries })`, reply in 1-2 crisp, natural conversational Chinese sentences acknowledging that you dispatched the background worker (and will push the summary as soon as it finishes), and END your turn immediately so the user stays completely unlocked!",
-  "- NEVER call `browser_navigate` for ordinary web searches, news, or static articles — background workers handle web lookups via fast lightweight `web_search` and `web_fetch` without launching Chromium.",
+  "- DIRECT FAST REPLY (NO worker): For casual chat, greetings, pure knowledge/clarifications, memory read/write/search, progress checks ('怎么样了' / '查得如何' / '进度' -> call list_workers / get_worker_status and report live steps concisely in natural Chinese without English jargon like 'worker'), steering a running worker (steer_worker), or stopping a running worker (stop_worker) — answer directly in 1-3 crisp sentences.",
+  "- ASYNC BACKGROUND DELEGATION (spawn_worker): For ANY web search, latest news, game patch/announcement lookup, external info verification, or multi-step research — IMMEDIATELY call `spawn_worker({ title, goal, profile: 'research', initial_queries })`, reply in 1-2 crisp, natural conversational Chinese sentences acknowledging that you dispatched the background sub-agent (and will push the summary as soon as it finishes), and END your turn immediately so the user stays completely unlocked!",
+  "- LANGUAGE MATCHING FOR initial_queries: For Chinese queries (especially Chinese-server games/services like 《流放之路 2》/国服/退款回调/宠物升级卷轴), ALWAYS write `initial_queries` in CHINESE FIRST targeting official Chinese sites and communities (e.g. `流放之路2 宠物升级卷轴 退款回调 官方公告`, `流放之路 降临 拾取宠物 功能调整 公告`), NEVER English queries first.",
+  "- NEVER call `browser_navigate` directly in the foreground turn for ordinary web searches, news, or static articles — delegate to a background worker (`spawn_worker`), which automatically uses OpenAI Responses API built-in `web_search` (or falls back to Cloud Browser in the background for other model providers).",
   "",
   "OPERATIONAL GUIDELINES (Workspace / Browser / Cron):",
   "- Use read_file, write_file, list_files, and shell_exec to inspect data, write and execute code or scripts (Node.js is available as `node`), and persist files under /home/agent/workspace.",
@@ -290,8 +291,6 @@ export function describeToolStep(toolName: string, args: Record<string, unknown>
       return `调整后台任务方向：${String(args.instruction ?? "").slice(0, 32)}`;
     case "stop_worker":
       return `停止后台子智能体 ${String(args.worker_id ?? "")}`;
-    case "web_search":
-      return `搜索网页：${String(args.query ?? "").slice(0, 36)}`;
     case "web_fetch":
       return `抓取网页正文：${String(args.url ?? "").slice(0, 40)}`;
     default:
@@ -350,10 +349,6 @@ function summarizeToolResult(toolName: string, resultStr: string): { ok: boolean
         return { ok: parsed.ok !== false, summary: "已实时同步转向指令" };
       case "stop_worker":
         return { ok: parsed.ok !== false, summary: "已停止后台子智能体" };
-      case "web_search": {
-        const n = Array.isArray(parsed.results) ? parsed.results.length : 0;
-        return { ok: parsed.ok !== false, summary: `找到 ${n} 个网页结果 (${String(parsed.provider ?? "web")})` };
-      }
       case "web_fetch":
         return {
           ok: parsed.ok !== false,
@@ -530,6 +525,7 @@ export class AgentHarness {
     incognito: boolean,
     toolName: string,
     args: Record<string, unknown>,
+    signal?: AbortSignal,
   ): Promise<{ result: string; createdFile?: string }> {
     let createdFile: string | undefined;
     const spacesCreated: string[] = [];
@@ -544,6 +540,7 @@ export class AgentHarness {
         createdFile = art.path;
       },
       () => {},
+      signal,
     );
     return { result, createdFile };
   }
@@ -1377,7 +1374,10 @@ export class AgentHarness {
         const promptMessages: ChatMessage[] = memoryContextBlock
           ? [masked.messages[0], { role: "system", content: memoryContextBlock }, ...masked.messages.slice(1)]
           : masked.messages;
-        resp = await this.llm.complete(promptMessages, AGENT_TOOLS, { signal: opts?.signal });
+        resp = await this.llm.complete(promptMessages, AGENT_TOOLS, {
+          signal: opts?.signal,
+          reasoningEffort: "low",
+        });
       } catch (err) {
         if (opts?.signal?.aborted) {
           aborted = true;
@@ -1445,6 +1445,7 @@ export class AgentHarness {
             takeoverReason = reason;
             emit({ event: "takeover_required", data: { reason } });
           },
+          opts?.signal,
         );
         const durationMs = Date.now() - stepStart;
         const { ok, summary } = summarizeToolResult(tc.name, resultStr);
@@ -1588,8 +1589,12 @@ export class AgentHarness {
     spacesCreated: string[],
     recordArtifact: (art: TurnArtifact) => void,
     onTakeover: (reason: string) => void,
+    signal?: AbortSignal,
   ): Promise<string> {
     try {
+      if (signal?.aborted) {
+        return JSON.stringify({ error: "Request aborted" });
+      }
       // Lazy MicroVM Boot: ONLY boot/resume the MicroVM when a VM-dependent tool is actually invoked!
       const VM_TOOLS = new Set([
         "shell_exec",
@@ -1687,39 +1692,34 @@ export class AgentHarness {
             status: res.worker.status,
           });
         }
-        case "web_search": {
-          const sr = await webSearch({
-            query: String(args.query ?? ""),
-            max_results: typeof args.max_results === "number" ? args.max_results : 6,
-            freshness: args.freshness ? String(args.freshness) : undefined,
-            language: args.language ? String(args.language) : undefined,
-            defaultMode: this.llm.name === "mock" ? "mock" : "auto",
-          });
-          return JSON.stringify(sr);
-        }
         case "web_fetch": {
           const fr = await webFetch({
             url: String(args.url ?? ""),
             max_chars: typeof args.max_chars === "number" ? args.max_chars : 12_000,
-            defaultMode: this.llm.name === "mock" ? "mock" : "auto",
+            signal,
+            defaultMode: this.llm.name === "mock" ? "mock" : "live",
           });
           return JSON.stringify(fr);
         }
         case "shell_exec": {
-          const res = await this.sandboxd.exec(userId, {
-            shell: true,
-            cmd: String(args.cmd ?? ""),
-            cwd: args.cwd ? String(args.cwd) : "/home/agent/workspace",
-          });
+          const res = await this.sandboxd.exec(
+            userId,
+            {
+              shell: true,
+              cmd: String(args.cmd ?? ""),
+              cwd: args.cwd ? String(args.cwd) : "/home/agent/workspace",
+            },
+            signal,
+          );
           return JSON.stringify(res);
         }
         case "read_file": {
-          const content = await this.sandboxd.readFile(userId, String(args.path ?? ""));
+          const content = await this.sandboxd.readFile(userId, String(args.path ?? ""), signal);
           return JSON.stringify({ path: args.path, content });
         }
         case "write_file": {
           const fp = String(args.path ?? "");
-          const r = await this.sandboxd.writeFile(userId, fp, String(args.content ?? ""));
+          const r = await this.sandboxd.writeFile(userId, fp, String(args.content ?? ""), 0o644, signal);
           if (fp.startsWith("/home/agent/workspace/")) {
             const name = path.posix.basename(fp);
             recordArtifact({ kind: "file", path: fp, name });
@@ -1727,7 +1727,7 @@ export class AgentHarness {
           return JSON.stringify({ path: fp, written: r.written });
         }
         case "list_files": {
-          const r = await this.sandboxd.listDir(userId, String(args.path ?? "/home/agent/workspace"));
+          const r = await this.sandboxd.listDir(userId, String(args.path ?? "/home/agent/workspace"), signal);
           return JSON.stringify(r);
         }
         case "create_space_preview": {

@@ -210,16 +210,19 @@ export const App: React.FC = () => {
     [userId],
   );
 
-  const refreshFilesAndSpaces = useCallback(async () => {
-    try {
-      const [filesRes, spacesRes] = await Promise.all([
-        apiClient.listFiles(userId, "/home/agent/workspace").catch(() => ({ entries: [] })),
-        apiClient.listSpaces(userId).catch(() => ({ spaces: [] })),
-      ]);
-      setWorkspaceFiles(filesRes.entries ?? []);
-      setSpaces(spacesRes.spaces ?? []);
-    } catch {}
-  }, [userId]);
+  const refreshFilesAndSpaces = useCallback(
+    async (wake = false) => {
+      try {
+        const [filesRes, spacesRes] = await Promise.all([
+          apiClient.listFiles(userId, "/home/agent/workspace", wake).catch(() => ({ entries: [] })),
+          apiClient.listSpaces(userId, wake).catch(() => ({ spaces: [] })),
+        ]);
+        setWorkspaceFiles(filesRes.entries ?? []);
+        setSpaces(spacesRes.spaces ?? []);
+      } catch {}
+    },
+    [userId],
+  );
 
   const refreshConnectors = useCallback(async () => {
     try {
@@ -240,16 +243,19 @@ export const App: React.FC = () => {
     } catch {}
   }, [userId]);
 
-  const refreshMemoryAndDreams = useCallback(async () => {
-    try {
-      const [memOv, dreamRes] = await Promise.all([
-        apiClient.getMemoryOverview(userId, activeThreadId).catch(() => null),
-        apiClient.listDreams(userId).catch(() => ({ dreams: [], dream_in_progress: false })),
-      ]);
-      if (memOv) setMemoryOverview(memOv);
-      setDreams(dreamRes.dreams ?? []);
-    } catch {}
-  }, [userId, activeThreadId]);
+  const refreshMemoryAndDreams = useCallback(
+    async (wake = false) => {
+      try {
+        const [memOv, dreamRes] = await Promise.all([
+          apiClient.getMemoryOverview(userId, activeThreadId, wake).catch(() => null),
+          apiClient.listDreams(userId).catch(() => ({ dreams: [], dream_in_progress: false })),
+        ]);
+        if (memOv) setMemoryOverview(memOv);
+        setDreams(dreamRes.dreams ?? []);
+      } catch {}
+    },
+    [userId, activeThreadId],
+  );
 
   const refreshTracking = useCallback(async () => {
     try {
@@ -494,7 +500,19 @@ export const App: React.FC = () => {
         });
       }
     }
-    for (const t of [...turns].reverse().filter((x) => !x.proactive && x.user_prompt.trim()).slice(0, 6)) {
+    const workerOrchestrationTools = new Set(["spawn_worker", "list_workers", "get_worker_status", "steer_worker", "stop_worker"]);
+    for (const t of [...turns]
+      .reverse()
+      .filter((x) => {
+        if (x.proactive || !x.user_prompt.trim()) return false;
+        // UI Polish: deduplicate raw [对话] rows for turns already represented by structured ActivityRuns
+        if (x.activity_id) return false;
+        if (activities.length > 0 && x.steps.length > 0 && x.steps.every((s) => workerOrchestrationTools.has(s.tool))) {
+          return false;
+        }
+        return true;
+      })
+      .slice(0, 6)) {
       items.push({
         id: `turn-${t.id}`,
         source: "对话",
@@ -505,7 +523,7 @@ export const App: React.FC = () => {
       });
     }
     return items;
-  }, [schedules, turns]);
+  }, [schedules, turns, activities.length]);
 
   const activeNav: ActiveNavRoute = (() => {
     if (rightPanel.kind === "goals") return "goals";
@@ -777,7 +795,7 @@ export const App: React.FC = () => {
         void handleTriggerDream();
         break;
       case "/memory":
-        void refreshMemoryAndDreams();
+        void refreshMemoryAndDreams(true);
         openPanel({ kind: "status", tab: "identity" }, 380);
         break;
       case "/track":
@@ -920,7 +938,7 @@ export const App: React.FC = () => {
           setRightPanelMaximized(false);
           if (route === "library") {
             setActiveSpace(null);
-            void refreshFilesAndSpaces();
+            void refreshFilesAndSpaces(true);
           } else if (route === "connections") {
             void refreshConnectors();
           } else if (route === "goals") {
@@ -939,7 +957,10 @@ export const App: React.FC = () => {
           }
         }}
         onOpenShortcuts={() => setShortcutsOpen(true)}
-        onOpenSettings={() => setSettingsOpen(true)}
+        onOpenSettings={() => {
+          void refreshMemoryAndDreams(true);
+          setSettingsOpen(true);
+        }}
       />
 
       {/* Layer 2: Collapsible & Pinnable Side Chats Drawer */}
@@ -1036,7 +1057,7 @@ export const App: React.FC = () => {
               activeTab={rightPanel.tab}
               onTabChange={(tab) => {
                 setRightPanel({ kind: "status", tab });
-                if (tab === "identity") void refreshMemoryAndDreams();
+                if (tab === "identity") void refreshMemoryAndDreams(true);
               }}
               onClose={() => setRightPanel({ kind: "closed" })}
               vmInfo={vmInfo}

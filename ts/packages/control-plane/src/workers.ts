@@ -4,7 +4,12 @@ import path from "node:path";
 import type { UserEventBus } from "./events.ts";
 import type { ChatMessage, LLMProvider, ToolDef } from "./llm.ts";
 import { HttpError } from "./memory.ts";
-import { webFetch, webSearch, type WebFetchResponse, type WebSearchResponse, type WebSearchResultItem } from "./websearch.ts";
+import {
+  extractDomain,
+  webFetch,
+  type WebFetchResponse,
+  type WebSearchResultItem,
+} from "./webfetch.ts";
 
 export type ActivityStatus = "running" | "completed" | "stopped" | "failed";
 export type WorkerProfile = "research" | "sandbox" | "browser" | "general";
@@ -118,55 +123,42 @@ export interface WorkerToolDelegate {
     incognito: boolean,
     toolName: string,
     args: Record<string, unknown>,
+    signal?: AbortSignal,
   ) => Promise<{ result: string; createdFile?: string }>;
   onWorkerCompleted: (worker: SubAgentWorker, activity: ActivityRun) => Promise<void>;
 }
 
-const WORKER_SYSTEM_PROMPT = [
+const NATIVE_SEARCH_WORKER_SYSTEM_PROMPT = [
   "[SUBAGENT_WORKER_MODE]",
   "You are an autonomous background Sub-Agent Worker (子智能体) executing a delegated task for the user while the Foreground Concierge stays free to chat.",
   "",
-  "STRICT TOOL SELECTION HIERARCHY:",
-  "1. For ANY web information lookup, latest news, game announcements/patch notes, pricing, docs, FAQs, or Q&A: ALWAYS call `web_search` first (1-2 targeted Chinese or bilingual queries), then call `web_fetch` on the top 1-2 most authoritative primary URLs to read the full page text.",
-  "2. NEVER launch `browser_navigate` / Chromium for search engines (Google/Bing/Baidu) or ordinary readable web articles!",
-  "3. Only use `browser_navigate` / `browser_snapshot` when the task explicitly requires interactive JavaScript login, MFA/human takeover, clicking dynamic SPA controls, or taking visual screenshots.",
-  "4. Only use `shell_exec` / `read_file` / `write_file` when local workspace code execution or file operations are needed.",
+  "LANGUAGE & REGION MATCHING FIRST:",
+  "- ALWAYS match the user's language and server/region FIRST. For Chinese queries (especially Chinese-server game/product questions like 《流放之路 2》/国服/腾讯公告/退款回调/宠物升级卷轴), search in CHINESE FIRST (e.g. `流放之路2 宠物升级卷轴 退款回调 官方公告` or `流放之路 降临 拾取宠物 功能调整 公告`), targeting official Chinese sites and communities (`poe2.qq.com`, `caimogu.cc`, `nga.178.com`, `bilibili.com`, `poe2db.tw`) rather than unrelated English international forums!",
+  "",
+  "NATIVE WEB SEARCH & TOOL HIERARCHY:",
+  "1. You have OpenAI Responses API built-in `web_search` enabled directly on this model turn! Use it directly to search and verify authoritative primary sources quickly.",
+  "2. Only call `web_fetch` if you need to read the raw full text of 1 specific primary URL that your built-in web search surfaced.",
+  "3. NEVER launch `browser_navigate` / Chromium for search engines or ordinary readable web articles!",
+  "4. Only use `browser_navigate` / `browser_snapshot` when the task explicitly requires interactive JavaScript login, MFA/human takeover, or dynamic SPA interaction.",
+  "5. Only use `shell_exec` / `read_file` / `write_file` when local workspace code execution or file operations are needed.",
   "",
   "EXECUTION & OUTPUT RULES:",
-  "- If you receive a mid-flight steering message (【用户中途补充/转向指令】), immediately adapt your next query/steps and address the new requirement in your final report.",
-  "- Ground every conclusion in the actual `web_search` / `web_fetch` / tool outputs you observed. Cite authoritative sources with their exact titles and URLs.",
+  "- If you receive a mid-flight steering message (【用户中途补充/转向指令】), immediately adapt your search/steps and address the new requirement in your final report.",
+  "- Ground every conclusion in verified primary sources and cite exact titles/URLs.",
   "- Respond concisely and clearly in the user's language (default Chinese for Chinese queries) with a direct conclusion first, followed by structured key points and practical takeaways.",
 ].join("\n");
 
-export const WORKER_TOOLS: ToolDef[] = [
-  {
-    name: "web_search",
-    description:
-      "Fast, lightweight web search returning structured titles, URLs, domains, and snippets without launching Chromium. ALWAYS use this first for web lookups, news, announcements, and docs.",
-    parameters: {
-      type: "object",
-      properties: {
-        query: { type: "string", description: "Targeted search query" },
-        max_results: { type: "number", description: "Maximum number of results (1-10, default 6)" },
-        freshness: { type: "string", description: "Optional recency hint (e.g., day, week, month)" },
-        language: { type: "string", description: "Optional language hint (e.g., zh-CN, en)" },
-      },
-      required: ["query"],
-    },
-  },
-  {
-    name: "web_fetch",
-    description:
-      "Lightweight HTTP page fetcher with SSRF protection and automatic UTF-8/GBK/GB18030 decoding that extracts readable Markdown text from a URL without launching Chromium.",
-    parameters: {
-      type: "object",
-      properties: {
-        url: { type: "string", description: "Public http:// or https:// URL to fetch" },
-        max_chars: { type: "number", description: "Maximum characters to return (default 12000)" },
-      },
-      required: ["url"],
-    },
-  },
+const BROWSER_FALLBACK_WORKER_SYSTEM_PROMPT = [
+  "[SUBAGENT_WORKER_MODE]",
+  "You are an autonomous background Sub-Agent Worker (子智能体) executing a delegated task for the user while the Foreground Concierge stays free to chat.",
+  "",
+  "当前模型提供商不支持 OpenAI Responses API 内置 `web_search`，请使用隔离云电脑浏览器工具（`browser_navigate` / `browser_snapshot` / `browser_click` / `browser_type`）在后台完成网页查询与阅读，完成后整理清晰结论返回。",
+  "- Match the user's language and region FIRST (Chinese queries & official Chinese pages for Chinese questions).",
+  "- If you receive a mid-flight steering message (【用户中途补充/转向指令】), immediately adapt your browser navigation and address it in your final report.",
+  "- Return a clear, structured summary citing the pages you visited.",
+].join("\n");
+
+const COMMON_SANDBOX_AND_BROWSER_TOOLS: ToolDef[] = [
   {
     name: "shell_exec",
     description: "Run a shell command inside the user's isolated Linux microVM (lazy-boots VM only if needed).",
@@ -208,7 +200,7 @@ export const WORKER_TOOLS: ToolDef[] = [
   },
   {
     name: "browser_navigate",
-    description: "Open a URL in the isolated Chromium Browser Cell ONLY for interactive web apps requiring JS/login/takeover.",
+    description: "Open a URL in the isolated Chromium Browser Cell.",
     parameters: {
       type: "object",
       properties: { url: { type: "string" } },
@@ -248,6 +240,23 @@ export const WORKER_TOOLS: ToolDef[] = [
     },
   },
 ];
+
+const WEB_FETCH_TOOL: ToolDef = {
+  name: "web_fetch",
+  description:
+    "Optional lightweight HTTP page fetcher with strict SSRF protection and UTF-8/GB18030 decoding for reading full raw text of 1 specific authoritative URL.",
+  parameters: {
+    type: "object",
+    properties: {
+      url: { type: "string", description: "Public http:// or https:// URL to fetch" },
+      max_chars: { type: "number", description: "Maximum characters to return (default 12000)" },
+    },
+    required: ["url"],
+  },
+};
+
+export const NATIVE_SEARCH_WORKER_TOOLS: ToolDef[] = [WEB_FETCH_TOOL, ...COMMON_SANDBOX_AND_BROWSER_TOOLS];
+export const BROWSER_FALLBACK_WORKER_TOOLS: ToolDef[] = [...COMMON_SANDBOX_AND_BROWSER_TOOLS];
 
 function formatSubAgentLabel(index: number): string {
   return `子智能体 ${String(index).padStart(2, "0")}`;
@@ -666,21 +675,29 @@ export class WorkerManager {
     initialQueries?: string[],
   ): Promise<void> {
     const llm = this.delegate.getLLM();
-    const defaultSearchMode: "auto" | "mock" = llm.name === "mock" ? "mock" : "auto";
+    const fetchMode: "live" | "mock" = llm.name === "mock" ? "mock" : "live";
+    let useNativeWebSearch = llm.supportsNativeWebSearch();
+
     const initialHint =
       initialQueries && initialQueries.length > 0
         ? `\nSuggested initial search queries: ${initialQueries.join(" | ")}`
         : "";
 
     const messages: ChatMessage[] = [
-      { role: "system", content: WORKER_SYSTEM_PROMPT },
+      {
+        role: "system",
+        content: useNativeWebSearch ? NATIVE_SEARCH_WORKER_SYSTEM_PROMPT : BROWSER_FALLBACK_WORKER_SYSTEM_PROMPT,
+      },
       {
         role: "user",
         content: `Task Title: ${worker.title}\nProfile: ${worker.profile}\nGoal: ${worker.goal}${initialHint}`,
       },
     ];
 
-    const maxRounds = 10;
+    const maxRounds = 8;
+    const loopStartMs = Date.now();
+    const HARD_SYNTHESIS_BUDGET_MS = 55_000;
+    let wrapUpInjected = false;
     let finalReport = "";
 
     try {
@@ -698,10 +715,138 @@ export class WorkerManager {
           });
         }
 
-        const resp = await llm.complete(messages, WORKER_TOOLS, { signal: ac.signal });
+        const elapsedMs = Date.now() - loopStartMs;
+        const hitHardSynthesis = elapsedMs >= HARD_SYNTHESIS_BUDGET_MS || round >= 6;
+        const baseTools = useNativeWebSearch ? NATIVE_SEARCH_WORKER_TOOLS : BROWSER_FALLBACK_WORKER_TOOLS;
+        const availableTools = hitHardSynthesis ? [] : baseTools;
+        const enableSearchThisRound = useNativeWebSearch && !hitHardSynthesis;
+
+        if (hitHardSynthesis && !wrapUpInjected) {
+          wrapUpInjected = true;
+          messages.push({
+            role: "system",
+            content: "请立即基于已收集的权威来源整理清晰、结构化的最终结论并结束任务。",
+          });
+        }
+
+        // Publish live status while LLM (and server-side OpenAI web_search_call) executes
+        if (round === 0) {
+          const liveSub = enableSearchThisRound
+            ? "正在通过 OpenAI 内置网页搜索检索权威来源…"
+            : "正在通过云端浏览器后台执行查询…";
+          worker.current_subtitle = liveSub;
+          activity.subtitle = liveSub;
+          worker.updated_at = new Date().toISOString();
+          activity.updated_at = worker.updated_at;
+          this.events.publish(worker.user_id, "activity_updated", { activity: this.attachSubagents(activity) });
+          this.publishAvatarStatus(worker.user_id);
+        }
+
+        const callStartMs = Date.now();
+        const resp = await llm.complete(messages, availableTools, {
+          signal: ac.signal,
+          enableNativeWebSearch: enableSearchThisRound,
+          reasoningEffort: enableSearchThisRound ? "medium" : "low",
+        });
+        const callLatencyMs = Date.now() - callStartMs;
 
         if (ac.signal.aborted || worker.status !== "running") {
           return;
+        }
+
+        // Seamless runtime fallback if an OpenAI-compatible endpoint rejects { type: "web_search" }!
+        if (resp.native_web_search_unsupported && useNativeWebSearch) {
+          useNativeWebSearch = false;
+          messages[0] = { role: "system", content: BROWSER_FALLBACK_WORKER_SYSTEM_PROMPT };
+          const nowIso = new Date().toISOString();
+          const fbStep: WorkerStep = {
+            id: `wstep_${crypto.randomBytes(4).toString("hex")}`,
+            kind: "thinking",
+            status: "completed",
+            title: "当前模型端点不支持内置 web_search，已自动切换至云端浏览器查询",
+            subtitle: "切换至云端浏览器回退模式",
+            started_at: nowIso,
+            completed_at: nowIso,
+          };
+          worker.steps.push(fbStep);
+          worker.current_subtitle = fbStep.subtitle!;
+          worker.updated_at = nowIso;
+          activity.subtitle = fbStep.subtitle!;
+          activity.updated_at = nowIso;
+          this.persist();
+          this.events.publish(worker.user_id, "worker_step", {
+            worker_id: worker.id,
+            activity_id: activity.id,
+            step: fbStep,
+            current_subtitle: worker.current_subtitle,
+          });
+          this.events.publish(worker.user_id, "activity_updated", { activity: this.attachSubagents(activity) });
+          this.publishAvatarStatus(worker.user_id);
+          continue;
+        }
+
+        // Record native OpenAI Responses API server-side web_search_call items as real WorkerSteps!
+        if (resp.native_web_search_calls && resp.native_web_search_calls.length > 0) {
+          const perStepMs = Math.max(1, Math.round(callLatencyMs / resp.native_web_search_calls.length));
+          for (const nwc of resp.native_web_search_calls) {
+            const stepIso = new Date().toISOString();
+            const isOpenPage = nwc.action_type === "open_page" || nwc.action_type === "find_in_page";
+            const nwcStep: WorkerStep = isOpenPage
+              ? {
+                  id: `wstep_${crypto.randomBytes(4).toString("hex")}`,
+                  kind: "web_fetch",
+                  status: nwc.status === "failed" ? "failed" : "completed",
+                  title: `已打开页面：${nwc.url || "网页"}`,
+                  subtitle: `OpenAI 内置浏览 (${extractDomain(nwc.url || "") || "web"})`,
+                  url: nwc.url,
+                  latency_ms: perStepMs,
+                  started_at: stepIso,
+                  completed_at: stepIso,
+                }
+              : {
+                  id: `wstep_${crypto.randomBytes(4).toString("hex")}`,
+                  kind: "web_search",
+                  status: nwc.status === "failed" ? "failed" : "completed",
+                  title: `找到 ${nwc.sources.length} 个网页结果：${nwc.query || worker.title}`,
+                  subtitle: `已搜索 ${nwc.sources.length} 个来源 (OpenAI Responses web_search)`,
+                  query: nwc.query || worker.title,
+                  sources: nwc.sources,
+                  detail: nwc.sources.slice(0, 8).map((s) => `- ${s.title} (${s.domain})`).join("\n"),
+                  latency_ms: perStepMs,
+                  started_at: stepIso,
+                  completed_at: stepIso,
+                };
+            worker.steps.push(nwcStep);
+            if (nwc.sources.length > 0) {
+              worker.sources = dedupSources(worker.sources, nwc.sources.slice(0, 12));
+              activity.sources = dedupSources(activity.sources ?? [], nwc.sources.slice(0, 12));
+            }
+            worker.current_subtitle = nwcStep.subtitle || nwcStep.title;
+            worker.updated_at = stepIso;
+            activity.subtitle = worker.current_subtitle;
+            activity.updated_at = stepIso;
+            this.persist();
+            this.events.publish(worker.user_id, "worker_step", {
+              worker_id: worker.id,
+              activity_id: activity.id,
+              step: nwcStep,
+              current_subtitle: worker.current_subtitle,
+            });
+            this.events.publish(worker.user_id, "activity_updated", { activity: this.attachSubagents(activity) });
+            this.publishAvatarStatus(worker.user_id);
+          }
+        }
+
+        // Merge grounded url_citation annotations FIRST (highest relevance!) into worker & activity sources
+        if (resp.citations && resp.citations.length > 0) {
+          const citedItems: WebSearchResultItem[] = resp.citations.map((c) => ({
+            title: c.title,
+            url: c.url,
+            domain: c.domain,
+            snippet: c.snippet,
+          }));
+          worker.sources = dedupSources(citedItems, worker.sources);
+          activity.sources = dedupSources(citedItems, activity.sources ?? []);
         }
 
         if (resp.tool_calls.length === 0) {
@@ -730,7 +875,6 @@ export class WorkerManager {
             status: "running",
             title: desc.title,
             subtitle: desc.subtitle,
-            ...(tc.name === "web_search" ? { query: String(tc.arguments.query ?? "") } : {}),
             ...(tc.name === "web_fetch" || tc.name === "browser_navigate"
               ? { url: String(tc.arguments.url ?? "") }
               : {}),
@@ -756,40 +900,14 @@ export class WorkerManager {
           let stepOk = true;
 
           try {
-            if (tc.name === "web_search") {
-              const q = String(tc.arguments.query ?? "").trim();
-              const maxRes = typeof tc.arguments.max_results === "number" ? tc.arguments.max_results : 6;
-              const sr: WebSearchResponse = await webSearch({
-                query: q,
-                max_results: maxRes,
-                freshness: tc.arguments.freshness ? String(tc.arguments.freshness) : undefined,
-                language: tc.arguments.language ? String(tc.arguments.language) : undefined,
-                signal: ac.signal,
-                defaultMode: defaultSearchMode,
-              });
-              toolResultStr = JSON.stringify(sr);
-              stepOk = sr.ok;
-              step.query = q;
-              step.sources = sr.results;
-              step.title = sr.ok
-                ? `找到 ${sr.results.length} 个网页结果：${q}`
-                : `网页搜索失败：${q}`;
-              step.subtitle = sr.ok
-                ? `已搜索 ${sr.results.length} 条结果 (${sr.provider})`
-                : sr.error || "搜索出错";
-              step.detail = sr.summary_hint || sr.results.map((r) => `- ${r.title} (${r.domain})`).join("\n");
-              if (sr.results.length > 0) {
-                worker.sources = dedupSources(worker.sources, sr.results);
-                activity.sources = dedupSources(activity.sources ?? [], sr.results);
-              }
-            } else if (tc.name === "web_fetch") {
+            if (tc.name === "web_fetch") {
               const targetUrl = String(tc.arguments.url ?? "").trim();
               const maxChars = typeof tc.arguments.max_chars === "number" ? tc.arguments.max_chars : 12_000;
               const fr: WebFetchResponse = await webFetch({
                 url: targetUrl,
                 max_chars: maxChars,
                 signal: ac.signal,
-                defaultMode: defaultSearchMode,
+                defaultMode: fetchMode,
               });
               toolResultStr = JSON.stringify(fr);
               stepOk = fr.ok;
@@ -819,6 +937,7 @@ export class WorkerManager {
                 Boolean(worker.incognito),
                 tc.name,
                 tc.arguments,
+                ac.signal,
               );
               toolResultStr = delegated.result;
               if (delegated.createdFile) {
@@ -1040,9 +1159,12 @@ export class WorkerManager {
     if (!this.storePath) return;
     try {
       fs.mkdirSync(path.dirname(this.storePath), { recursive: true });
-      const activitiesArr = [...this.activities.values()].slice(-200);
+      // Minor #4 fix: NEVER persist Incognito activity/worker metadata (goal, summary, steps) to host disk!
+      const activitiesArr = [...this.activities.values()].filter((a) => !a.incognito).slice(-200);
       const keepActIds = new Set(activitiesArr.map((a) => a.id));
-      const workersArr = [...this.workers.values()].filter((w) => keepActIds.has(w.activity_id));
+      const workersArr = [...this.workers.values()].filter(
+        (w) => !w.incognito && keepActIds.has(w.activity_id),
+      );
       const payload: PersistedWorkerState = { activities: activitiesArr, workers: workersArr };
       const tmp = `${this.storePath}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(payload, null, 2));

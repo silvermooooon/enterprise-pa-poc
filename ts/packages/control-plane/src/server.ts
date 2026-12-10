@@ -12,7 +12,17 @@ import {
   type LLMProvider,
   type OpenAIApiMode,
 } from "./llm.ts";
-import { HttpError, MemoryManager, validateSandboxFilePath } from "./memory.ts";
+import {
+  HttpError,
+  MEMORY_MAX_BYTES,
+  MEMORY_MAX_LINES,
+  MEMORY_MD_PATH,
+  MemoryManager,
+  REPORTED_PATH,
+  SOUL_PATH,
+  WIKI_INDEX_PATH,
+  validateSandboxFilePath,
+} from "./memory.ts";
 import { QuietOutbox } from "./outbox.ts";
 import { ExternalScheduler, type TimerKind } from "./scheduler.ts";
 import { TrackingManager, type GoalCategory, type NotifyPolicy, type TrackerCheckType, type TrackingKind, type TrackingStatus } from "./tracking.ts";
@@ -206,14 +216,25 @@ export async function startControlPlaneServer(opts: ControlPlaneOptions): Promis
   );
   const harness = new AgentHarness(sandboxd, initialLlm, cdpProxy, scheduler, memory, tracking, events);
   harnessRef = harness;
+
   const workers = new WorkerManager(
     events,
     {
       getLLM: () => harness.llm,
-      executeSandboxTool: (uid, tid, incognito, toolName, args) =>
-        harness.executeWorkerTool(uid, tid, incognito, toolName, args),
+      executeSandboxTool: (uid, tid, incognito, toolName, args, signal) =>
+        harness.executeWorkerTool(uid, tid, incognito, toolName, args, signal),
+      // Major #3 fix: Serialize proactive worker completion reply through EventInbox per-user turn lock
+      // so thread.history is NEVER mutated mid-turn between assistant(tool_calls) and tool outputs!
       onWorkerCompleted: async (worker, activity) => {
-        await harness.appendProactiveWorkerReply(worker.user_id, worker.thread_id, worker, activity);
+        await inbox.enqueueAndWait(
+          {
+            user_id: worker.user_id,
+            source: "proactive_reply",
+            title: `Proactive reply (${worker.subagent_label}): ${worker.title.slice(0, 50)}`,
+            payload: { thread_id: worker.thread_id, worker_id: worker.id, activity_id: activity.id },
+          },
+          () => harness.appendProactiveWorkerReply(worker.user_id, worker.thread_id, worker, activity),
+        );
       },
     },
     workerStorePath,
@@ -225,6 +246,7 @@ export async function startControlPlaneServer(opts: ControlPlaneOptions): Promis
     provider: harness.llm.name,
     model: harness.llm.model,
     api_mode: harness.llm.apiMode ?? harness.llm.name,
+    web_search_mode: harness.llm.getWebSearchMode(),
     base_url: runtimeSettings.base_url,
     auto_suspend_seconds: runtimeSettings.auto_suspend_seconds,
     has_api_key: Boolean(storedOpenAiKey),
@@ -696,7 +718,13 @@ export async function startControlPlaneServer(opts: ControlPlaneOptions): Promis
     }
 
     // Spaces (persistent in MicroVM /home/agent/spaces/ & /home/agent/workspace/spaces/)
+    // Major #1 fix: Lazy MicroVM boot — do NOT boot a COLD/SUSPENDED VM on read-only GET /spaces unless ?wake=1!
     if (method === "GET" && sub === "spaces") {
+      const wake = url.searchParams.get("wake") === "1" || url.searchParams.get("wake") === "true";
+      if (!wake && !(await harness.isSandboxRunning(userId))) {
+        sendJson(res, 200, { spaces: [], vm_cold: true }, clientType);
+        return true;
+      }
       const spaces = await harness.listSpaces(userId);
       sendJson(res, 200, { spaces }, clientType);
       return true;
@@ -740,6 +768,14 @@ export async function startControlPlaneServer(opts: ControlPlaneOptions): Promis
         "/home/agent/memory",
         "/home/agent",
       ]);
+      const wake = url.searchParams.get("wake") === "1" || url.searchParams.get("wake") === "true";
+      if (!wake && !(await harness.isSandboxRunning(userId))) {
+        sendJson(res, 200, { entries: [], vm_cold: true }, clientType);
+        return true;
+      }
+      if (wake) {
+        await harness.ensureWorkspaceBootstrapped(userId);
+      }
       sendJson(res, 200, await sandboxd.listDir(userId, safeDir), clientType);
       return true;
     }
@@ -775,11 +811,53 @@ export async function startControlPlaneServer(opts: ControlPlaneOptions): Promis
     // Stage 7: Multi-Tier Memory, Dreaming, Tracking, Event Inbox & Quiet Outbox
     // =========================================================================
     if (method === "GET" && sub === "memory/overview") {
+      const wake = url.searchParams.get("wake") === "1" || url.searchParams.get("wake") === "true";
+      const threadId = url.searchParams.get("thread_id") || "main";
+      const workingContext = memory.getWorkingContextStats(userId, threadId, harness.getHistory(userId, threadId));
+      // Major #1 fix: Lazy MicroVM boot — return lightweight cold overview without booting VM unless ?wake=1!
+      if (!wake && !(await harness.isSandboxRunning(userId))) {
+        const nowIso = new Date().toISOString();
+        sendJson(
+          res,
+          200,
+          {
+            user_id: userId,
+            vm_cold: true,
+            soul: { path: SOUL_PATH, size: 0, lines: 0, modified_at: nowIso, preview: "" },
+            memory_md: {
+              path: MEMORY_MD_PATH,
+              size: 0,
+              bytes: 0,
+              lines: 0,
+              max_lines: MEMORY_MAX_LINES,
+              max_bytes: MEMORY_MAX_BYTES,
+              modified_at: nowIso,
+              preview: "",
+            },
+            counts: {
+              notes: 0,
+              wiki_pages: 0,
+              broken_links: 0,
+              episodes: 0,
+              pending_episodes: memory.getPendingEpisodesCount(userId),
+              tracking_files: 0,
+            },
+            broken_links: [],
+            files: [],
+            wiki_index_path: WIKI_INDEX_PATH,
+            reported_path: REPORTED_PATH,
+            last_dream: dreaming.getLastDream(userId),
+            dream_in_progress: dreaming.isDreaming(userId),
+            dream_config: dreaming.getConfig(userId),
+            working_context: workingContext,
+          },
+          clientType,
+        );
+        return true;
+      }
       await harness.ensureWorkspaceBootstrapped(userId);
       const ov = await memory.getOverview(userId);
       const dreams = await dreaming.listDreamDiary(userId, 10);
-      const threadId = url.searchParams.get("thread_id") || "main";
-      const workingContext = memory.getWorkingContextStats(userId, threadId, harness.getHistory(userId, threadId));
       sendJson(
         res,
         200,
@@ -1377,6 +1455,7 @@ export async function startControlPlaneServer(opts: ControlPlaneOptions): Promis
             browser_tasks: harness.getBrowserTasks(defaultUserId),
             avatar_status: workers.getAvatarStatus(defaultUserId),
             active_workers: workers.listWorkers(defaultUserId, { status: "running" }),
+            web_search_mode: harness.llm.getWebSearchMode(),
             cdp_proxy_url: opts.cdpProxyUrl ?? null,
             vnc_ws_url: cdpProxy ? cdpProxy.vncWsUrl() : null,
           },

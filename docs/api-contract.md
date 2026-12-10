@@ -20,8 +20,8 @@ This document specifies the strictly decoupled, platform-agnostic Backend API ex
 
 ### Overview, Health & Runtime Settings
 - `GET /healthz` → `{ ok, service, api_version, llm_provider, llm_model }`
-- `GET /api/v1/overview` → `{ api_version, client_type, llm, settings, pool_stats, sandboxes, approvals, allow_rules, schedules, browser_state, active_browser_task, browser_tasks, cdp_proxy_url, vnc_ws_url }`
-- `GET /api/v1/settings` → `{ provider, model, api_mode, base_url, auto_suspend_seconds, has_api_key }` (never echoes raw API keys)
+- `GET /api/v1/overview` → `{ api_version, client_type, llm, settings, pool_stats, sandboxes, approvals, allow_rules, schedules, browser_state, active_browser_task, browser_tasks, avatar_status, active_workers, web_search_mode, cdp_proxy_url, vnc_ws_url }`
+- `GET /api/v1/settings` → `{ provider, model, api_mode, web_search_mode, base_url, auto_suspend_seconds, has_api_key }` (never echoes raw API keys; `web_search_mode` is `"openai_responses_native" | "browser_fallback" | "mock_native"`)
 - `PATCH /api/v1/settings` `{ provider?, model?, base_url?, api_key?, api_mode?, auto_suspend_seconds? }` → updated public settings; emits `settings_updated` SSE event.
 
 ### Threads / Side Chats (Shared Cloud VM, Isolated Conversation Context & Incognito Mode)
@@ -50,11 +50,11 @@ This document specifies the strictly decoupled, platform-agnostic Backend API ex
 
 ### Workspace Files & Persistent Spaces
 - `POST /api/v1/users/:userId/files/upload` `{ filename, content_base64? | content? }` → `{ path, name, size }` (sanitized into `/home/agent/workspace/<name>`)
-- `GET /api/v1/users/:userId/files?path=/home/agent/workspace` → `{ entries: DirEntry[] }`
+- `GET /api/v1/users/:userId/files?path=/home/agent/workspace&wake=1` → `{ entries: DirEntry[], vm_cold?: boolean }` (returns empty cold list without booting VM unless `?wake=1` or VM is already running)
 - `GET /api/v1/users/:userId/files/read?path=...` & `GET /api/v1/users/:userId/files/content?path=...` (alias `GET /api/v1/files/content?path=...`) → `{ path, content }`
 - `POST /api/v1/users/:userId/files/write` & `PUT /api/v1/users/:userId/files/content` (alias `PUT /api/v1/files/content`) `{ path, content }` → `{ path, written }`
 - `DELETE /api/v1/users/:userId/files?path=...` (alias `DELETE /api/v1/files?path=...`) → `{ ok, path }`
-- `GET /api/v1/users/:userId/spaces` (alias `GET /api/v1/spaces`) → `{ spaces: SpaceRecord[] }` (backed by persistent `/home/agent/spaces/` & `/home/agent/workspace/spaces/` inside MicroVM)
+- `GET /api/v1/users/:userId/spaces?wake=1` (alias `GET /api/v1/spaces`) → `{ spaces: SpaceRecord[], vm_cold?: boolean }` (backed by persistent `/home/agent/spaces/` & `/home/agent/workspace/spaces/` inside MicroVM; lazy-boot safe unless `?wake=1`)
 - `POST /api/v1/users/:userId/spaces` (alias `POST /api/v1/spaces`) `{ name, content? | html?, format?: "html" | "md" }` → `SpaceRecord`
 - `GET /spaces/:userId/:name` → sandboxed `text/html` or `text/markdown` Space preview (`Content-Security-Policy: default-src 'self' 'unsafe-inline' data:;`)
 
@@ -89,7 +89,7 @@ This document specifies the strictly decoupled, platform-agnostic Backend API ex
 - `DELETE /api/v1/cron/:id` (alias `DELETE /api/v1/schedules/:id`) → `{ ok }`
 
 ### Multi-Tier Memory & Offline Dreaming (`/api/v1/memory/*`)
-- `GET /api/v1/memory/overview?user_id=...` → `{ soul, memory_md: { lines, bytes, size, max_lines: 200, max_bytes: 25600 }, counts, broken_links, files, last_dream, dream_in_progress, dream_config, working_context }`
+- `GET /api/v1/memory/overview?user_id=...&wake=1` → `{ soul, memory_md: { lines, bytes, size, max_lines: 200, max_bytes: 25600 }, counts, broken_links, files, last_dream, dream_in_progress, dream_config, working_context, vm_cold?: boolean }` (returns lightweight cold metadata without booting VM unless `?wake=1` or VM is already running)
 - `GET /api/v1/memory/search?user_id=...&q=...` → `{ query, hits: MemorySearchHit[] }` (hybrid BM25 + salience + recency)
 - `POST /api/v1/memory/note` `{ scope?, category?, path?, title?, content, evidence?, traps?, salience?, trust_tier?, replace? }` → `{ ok, path, sanitized_warnings? }` (strict HTTP 400 on path traversal / `%2e%2e` / untrusted SOUL/rule writes; HTTP 403 on cross-tenant `user_id` mismatch)
 - `DELETE /api/v1/memory/note?user_id=...&path=...` (or `?fact=...`) → `{ ok, removed_paths, updated_paths }` (strict HTTP 400 on path traversal / `%2e%2e`)

@@ -1,13 +1,14 @@
 import fs from "node:fs";
+import http from "node:http";
 import path from "node:path";
 import {
   CDPProxyClient,
   SandboxdClient,
   startDaemonProcess,
 } from "../packages/control-plane/src/index.ts";
-import { MockLLMProvider } from "../packages/control-plane/src/llm.ts";
+import { MockLLMProvider, OpenAICompatibleProvider } from "../packages/control-plane/src/llm.ts";
 import { startControlPlaneServer } from "../packages/control-plane/src/server.ts";
-import { webFetch, webSearch } from "../packages/control-plane/src/websearch.ts";
+import { sanitizeSearchUrl, webFetch } from "../packages/control-plane/src/webfetch.ts";
 import type { ActivityRunWithSubagents, SubAgentWorker } from "../packages/control-plane/src/workers.ts";
 import {
   CDP_PROXY_BIN,
@@ -89,12 +90,21 @@ function connectSSE(url: string): { events: CapturedSSE[]; close: () => void } {
 async function main() {
   const runner = new VerifyRunner("verify_09_foreground_workers_websearch");
   process.env.MOCK_WORKER_STEP_DELAY_MS = "500";
-  process.env.WEB_SEARCH_PROVIDER = "mock";
 
   const sandboxdPort = await getFreePort();
   const sentinelAdminPort = await getFreePort();
   const cdpProxyPort = await getFreePort();
   const controlPlanePort = await getFreePort();
+  const fallbackWebPort = await getFreePort();
+
+  // Lightweight local web page served via sentinel-proxy --route for real Chromium Browser Fallback verification
+  const fallbackWebSrv = http.createServer((_req, res) => {
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.end(
+      "<!doctype html><html><head><title>BrowserFallbackPage</title></head><body><h1>BROWSER_FALLBACK_CONTENT_OK</h1><p>Verified background Cloud Browser fallback.</p></body></html>",
+    );
+  });
+  await new Promise<void>((resolve) => fallbackWebSrv.listen(fallbackWebPort, "127.0.0.1", () => resolve()));
 
   const runId = `v09_${Date.now()}`;
   const workDir = path.join(DATA_DIR, "verify-runs", runId);
@@ -116,6 +126,10 @@ async function main() {
       path.join(workDir, "vault.enc.json"),
       "--tunnel-secret",
       "verify09-secret",
+      "--host-override",
+      `fallback.local=127.0.0.1:${fallbackWebPort}`,
+      "--allow-upstream-addrs",
+      `127.0.0.1:${fallbackWebPort}`,
     ],
     `http://127.0.0.1:${sentinelAdminPort}/healthz`,
     path.join(workDir, "sentinel.log"),
@@ -154,6 +168,7 @@ async function main() {
   try {
     const sbx = new SandboxdClient(`http://127.0.0.1:${sandboxdPort}`);
     const cdp = new CDPProxyClient(`http://127.0.0.1:${cdpProxyPort}`);
+    const mockLlm = new MockLLMProvider({ nativeWebSearchEnabled: true });
 
     cp = await startControlPlaneServer({
       port: controlPlanePort,
@@ -163,7 +178,7 @@ async function main() {
       scheduleStorePath: path.join(workDir, "schedules.json"),
       workerStorePath: path.join(workDir, "workers-activities.json"),
       defaultIdleSuspendMs: 0,
-      llm: new MockLLMProvider(),
+      llm: mockLlm,
     });
 
     const userId = "user_a";
@@ -171,8 +186,36 @@ async function main() {
     await sleep(150);
 
     // =========================================================================
-    // 1. Lazy MicroVM Boot: Pure Chat succeeds with ZERO sandboxd boot calls!
+    // 1. Lazy MicroVM Boot: UI Mount endpoints (/spaces, /files, /memory/overview)
+    //    AND Pure Chat succeed with ZERO sandboxd boot calls! (Major #1)
     // =========================================================================
+    const coldSpaces = await jsonReq<{ spaces: unknown[]; vm_cold?: boolean }>(
+      `${cp.baseUrl}/api/v1/users/${userId}/spaces`,
+    );
+    const coldFiles = await jsonReq<{ entries: unknown[]; vm_cold?: boolean }>(
+      `${cp.baseUrl}/api/v1/users/${userId}/files?path=/home/agent/workspace`,
+    );
+    const coldMemOv = await jsonReq<{ vm_cold?: boolean; memory_md?: unknown }>(
+      `${cp.baseUrl}/api/v1/users/${userId}/memory/overview?thread_id=main`,
+    );
+    const sandboxesAfterUiMount = await sbx.listSandboxes();
+    runner.assert(
+      "lazy_vm_boot_ui_mount_endpoints_zero_sandboxes",
+      coldSpaces.status === 200 &&
+        coldSpaces.data.vm_cold === true &&
+        coldFiles.status === 200 &&
+        coldFiles.data.vm_cold === true &&
+        coldMemOv.status === 200 &&
+        coldMemOv.data.vm_cold === true &&
+        sandboxesAfterUiMount.sandboxes.length === 0,
+      {
+        spacesCold: coldSpaces.data.vm_cold,
+        filesCold: coldFiles.data.vm_cold,
+        memCold: coldMemOv.data.vm_cold,
+        sandboxes: sandboxesAfterUiMount.sandboxes.length,
+      },
+    );
+
     const pingStart = Date.now();
     const pingRes = await jsonReq<{ reply: string; steps: unknown[] }>(
       `${cp.baseUrl}/api/v1/users/${userId}/threads/main/chat`,
@@ -193,33 +236,22 @@ async function main() {
     );
 
     // =========================================================================
-    // 2. Direct Lightweight web_search & web_fetch + Strict SSRF Defense
+    // 2. SSRF-Hardened web_fetch + utm_source Stripping (Minor #2)
     // =========================================================================
-    const wsRes = await webSearch({
-      query: "流放之路2 宠物升级卷轴 退款回调",
-      max_results: 5,
-      defaultMode: "mock",
-    });
-    runner.assert(
-      "web_search_returns_structured_results",
-      wsRes.ok &&
-        wsRes.results.length >= 3 &&
-        wsRes.results.every((r) => Boolean(r.title && r.url && r.domain && r.snippet)),
-      { provider: wsRes.provider, count: wsRes.results.length, first: wsRes.results[0] },
-    );
-
     const wfRes = await webFetch({
-      url: "https://poe2.qq.com/webplat/info/news_version3/61550/61917/61918/m22869/202612/994289.shtml",
+      url: "https://poe2.qq.com/webplat/info/news_version3/61550/61917/61918/m22869/202612/994289.shtml?utm_source=openai",
       defaultMode: "mock",
     });
+    const cleanedUtm = sanitizeSearchUrl("https://poe2.qq.com/news/994289.shtml?utm_source=openai&utm_medium=referral&id=42");
     runner.assert(
-      "web_fetch_returns_structured_page_content",
+      "web_fetch_and_utm_sanitization",
       wfRes.ok &&
         wfRes.domain === "poe2.qq.com" &&
+        !wfRes.final_url.includes("utm_source") &&
         wfRes.title.includes("流放之路") &&
         wfRes.total_lines > 5 &&
-        wfRes.content.includes("宠物升级卷轴"),
-      { domain: wfRes.domain, title: wfRes.title, total_lines: wfRes.total_lines },
+        cleanedUtm === "https://poe2.qq.com/news/994289.shtml?id=42",
+      { domain: wfRes.domain, final_url: wfRes.final_url, cleanedUtm },
     );
 
     const ssrfTargets = [
@@ -230,6 +262,13 @@ async function main() {
       "http://172.16.0.1/secret",
       "http://192.168.1.1/router",
       "http://[::1]:8080/",
+      "http://[::ffff:0:127.0.0.1]/",
+      "http://[64:ff9b::127.0.0.1]/",
+      "http://[64:ff9b:1::1]/",
+      "http://[2001::1]/",
+      "http://[2002:7f00:1::1]/",
+      "http://[100::1]/",
+      "http://[2001:db8::1]/",
       "file:///etc/passwd",
     ];
     const ssrfResults = await Promise.all(
@@ -239,7 +278,7 @@ async function main() {
       }),
     );
     runner.assert(
-      "web_fetch_ssrf_defense_blocks_all_private_and_non_http_urls",
+      "web_fetch_ssrf_defense_blocks_all_private_ipv4_ipv6_nat64_and_non_http",
       ssrfResults.every(
         (r) => !r.ok && (r.error_code === "SSRF_BLOCKED" || r.error_code === "INVALID_URL"),
       ),
@@ -247,7 +286,150 @@ async function main() {
     );
 
     // =========================================================================
-    // 3. Fast Foreground Ack (<1.5s) + Async Sub-Agent Worker + Concurrent "怎么样了？"
+    // 3. OpenAI Responses API Built-in { type: "web_search" } Protocol Verification
+    //    & Runtime Settings Propagation (PATCH /api/v1/settings) (Major #2)
+    // =========================================================================
+    const mockOpenAiPort = await getFreePort();
+    const captured: { payload: Record<string, unknown> | null } = { payload: null };
+    const mockOpenAiSrv = http.createServer(async (req, res) => {
+      if (req.method === "POST" && req.url === "/v1/responses") {
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+        captured.payload = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: "resp_native_ws_test_1",
+            output: [
+              {
+                type: "web_search_call",
+                id: "ws_call_01",
+                status: "completed",
+                action: {
+                  type: "search",
+                  query: "流放之路2 宠物升级卷轴 退款回调 官方公告",
+                  sources: [
+                    {
+                      title: "《流放之路：降临》官方公告",
+                      url: "https://poe2.qq.com/news/994289.shtml?utm_source=openai",
+                    },
+                    {
+                      title: "踩蘑菇实测解读",
+                      url: "https://www.caimogu.cc/post/2535853.html?utm_source=openai",
+                    },
+                  ],
+                },
+              },
+              {
+                type: "message",
+                role: "assistant",
+                content: [
+                  {
+                    type: "output_text",
+                    text: "根据官网公告，流放之路1宠物升级卷轴不能在流放之路2中使用。",
+                    annotations: [
+                      {
+                        type: "url_citation",
+                        url: "https://poe2.qq.com/news/994289.shtml?utm_source=openai",
+                        title: "《流放之路：降临》官方公告",
+                        start_index: 0,
+                        end_index: 30,
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => mockOpenAiSrv.listen(mockOpenAiPort, "127.0.0.1", () => resolve()));
+
+    try {
+      // Switch runtime Settings Mock -> OpenAI Responses -> verify web_search_mode === 'openai_responses_native'
+      const setOpenAiResp = await jsonReq<{ web_search_mode: string; provider: string; api_mode: string }>(
+        `${cp.baseUrl}/api/v1/settings`,
+        {
+          method: "PATCH",
+          body: JSON.stringify({
+            provider: "openai",
+            model: "gpt-6-luna",
+            api_mode: "responses",
+            base_url: `http://127.0.0.1:${mockOpenAiPort}/v1`,
+            api_key: "sk-test-native-websearch",
+          }),
+        },
+      );
+      const ovRespMode = await jsonReq<{ web_search_mode: string }>(`${cp.baseUrl}/api/v1/overview?user_id=${userId}`);
+
+      // Invoke OpenAICompatibleProvider directly with enableNativeWebSearch: true
+      const nativeProvider = new OpenAICompatibleProvider({
+        apiKey: "sk-test-native-websearch",
+        baseUrl: `http://127.0.0.1:${mockOpenAiPort}/v1`,
+        model: "gpt-6-luna",
+        apiMode: "responses",
+      });
+      const nativeRes = await nativeProvider.complete(
+        [{ role: "user", content: "流放之路2 宠物升级卷轴 退款回调" }],
+        [],
+        { enableNativeWebSearch: true, reasoningEffort: "medium" },
+      );
+
+      // Switch runtime Settings to Chat Completions -> verify web_search_mode === 'browser_fallback'
+      const setChatResp = await jsonReq<{ web_search_mode: string; api_mode: string }>(
+        `${cp.baseUrl}/api/v1/settings`,
+        {
+          method: "PATCH",
+          body: JSON.stringify({
+            provider: "openai",
+            model: "gpt-4o-mini",
+            api_mode: "chat",
+          }),
+        },
+      );
+
+      // Restore MockLLMProvider cleanly
+      await jsonReq(`${cp.baseUrl}/api/v1/settings`, {
+        method: "PATCH",
+        body: JSON.stringify({ provider: "mock" }),
+      });
+
+      const sentTools = (captured.payload?.tools as Array<{ type?: string }> | undefined) ?? [];
+      const sentInclude = (captured.payload?.include as string[] | undefined) ?? [];
+      runner.assert(
+        "openai_responses_native_web_search_protocol_and_runtime_settings_mode",
+        setOpenAiResp.data.web_search_mode === "openai_responses_native" &&
+          ovRespMode.data.web_search_mode === "openai_responses_native" &&
+          setChatResp.data.web_search_mode === "browser_fallback" &&
+          sentTools.some((t) => t.type === "web_search") &&
+          sentInclude.includes("web_search_call.action.sources") &&
+          (nativeRes.native_web_search_calls?.length ?? 0) === 1 &&
+          nativeRes.native_web_search_calls![0].sources.length === 2 &&
+          nativeRes.native_web_search_calls![0].sources.every((s) => !s.url.includes("utm_source")) &&
+          (nativeRes.citations?.length ?? 0) === 1 &&
+          nativeRes.citations![0].url === "https://poe2.qq.com/news/994289.shtml",
+        {
+          responsesMode: setOpenAiResp.data.web_search_mode,
+          chatMode: setChatResp.data.web_search_mode,
+          sentTools,
+          sentInclude,
+          nativeCalls: nativeRes.native_web_search_calls?.length,
+          citations: nativeRes.citations,
+        },
+      );
+    } finally {
+      await new Promise<void>((resolve) => mockOpenAiSrv.close(() => resolve()));
+    }
+
+    // Re-attach configurable mockLlm instance for remainder of test
+    cp.harness.setLLMProvider(mockLlm);
+
+    // =========================================================================
+    // 4. Fast Foreground Ack (<1.5s) + Async Native-WebSearch Worker + Concurrent "怎么样了？"
     // =========================================================================
     const poePrompt = "流放之路 2 里面 还能用流放之路 1 里抽到的 宠物升级卷轴吗  在最新的退款回调之后";
     const ackStart = Date.now();
@@ -274,7 +456,6 @@ async function main() {
       { ackMs, worker1Id, activity1Id, reply: ackRes.data.reply },
     );
 
-    // Concurrent mid-flight progress check ("怎么样了？") MUST return immediately without blocking!
     const progressStart = Date.now();
     const progressRes = await jsonReq<{ reply: string }>(
       `${cp.baseUrl}/api/v1/users/${userId}/threads/main/chat`,
@@ -293,7 +474,7 @@ async function main() {
     );
 
     // =========================================================================
-    // 4. Multi-Tenant IDOR Isolation (User B -> HTTP 403 on User A's worker & activity)
+    // 5. Multi-Tenant IDOR Isolation (User B -> HTTP 403 on User A's worker & activity)
     // =========================================================================
     const idorGetWorker = await jsonReq(
       `${cp.baseUrl}/api/v1/users/user_b/workers/${encodeURIComponent(worker1Id)}`,
@@ -324,7 +505,7 @@ async function main() {
     );
 
     // =========================================================================
-    // 5. Wait for Worker 1 Async Completion -> Synthesis Push, Persistence, Zero VM & Zero Chromium!
+    // 6. Wait for Worker 1 Completion -> EventInbox Serialized Synthesis, Zero VM & Zero Chromium!
     // =========================================================================
     let act1Final: ActivityRunWithSubagents | null = null;
     for (let i = 0; i < 40; i++) {
@@ -340,11 +521,35 @@ async function main() {
     await sleep(150);
 
     const msgsAfterDone = await jsonReq<{
-      turns: Array<{ id: string; proactive?: boolean; worker_id?: string; reply: string; sources?: unknown[] }>;
+      turns: Array<{ id: string; proactive?: boolean; worker_id?: string; reply: string; sources?: Array<{ url: string }> }>;
+      messages: Array<{ role: string; tool_calls?: unknown[]; tool_call_id?: string }>;
     }>(`${cp.baseUrl}/api/v1/users/${userId}/threads/main/messages`);
     const proactiveTurn = msgsAfterDone.data.turns.find(
       (t) => t.proactive === true && t.worker_id === worker1Id,
     );
+    const inboxAfterDone = await jsonReq<{ events: Array<{ source: string; status: string }> }>(
+      `${cp.baseUrl}/api/v1/users/${userId}/inbox`,
+    );
+    let interleavedViolation = false;
+    const histMsgs = msgsAfterDone.data.messages ?? [];
+    for (let i = 0; i < histMsgs.length; i++) {
+      const m = histMsgs[i];
+      if (m.role === "assistant" && Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
+        const next = histMsgs[i + 1];
+        if (!next || next.role !== "tool") {
+          interleavedViolation = true;
+        }
+      }
+    }
+    const proactiveInboxSerialized = inboxAfterDone.data.events.some(
+      (e) => e.source === "proactive_reply" && e.status === "done",
+    );
+    runner.assert(
+      "proactive_reply_serialized_via_event_inbox_with_valid_history_ordering",
+      proactiveInboxSerialized && !interleavedViolation,
+      { proactiveInboxSerialized, interleavedViolation, historyLen: histMsgs.length },
+    );
+
     const proactiveSse = sseSub.events.find((e) => {
       if (e.event !== "assistant_proactive_message") return false;
       const d = (e.data.data ?? e.data) as { worker_id?: string };
@@ -355,9 +560,11 @@ async function main() {
     const cdpStateAfterResearch = await cdp.getState();
 
     runner.assert(
-      "async_worker_completed_with_proactive_sse_and_persisted_sources",
+      "async_worker_completed_with_native_websearch_steps_and_proactive_sse",
       Boolean(act1Final && act1Final.status === "completed") &&
+        Boolean(act1Final?.subagents[0]?.steps.some((s) => s.kind === "web_search")) &&
         Boolean(proactiveTurn && proactiveTurn.reply.includes("不能") && (proactiveTurn.sources?.length ?? 0) >= 2) &&
+        Boolean(proactiveTurn?.sources?.every((s) => !s.url.includes("utm_source"))) &&
         Boolean(proactiveSse) &&
         avatarAfterDone.state === "idle",
       {
@@ -370,7 +577,7 @@ async function main() {
     );
 
     runner.assert(
-      "lightweight_web_research_zero_vm_boot_and_zero_chromium_launches",
+      "native_web_research_zero_vm_boot_and_zero_chromium_launches",
       sandboxesAfterWebResearch.sandboxes.length === 0 &&
         cp.harness.getBrowserEndpoint(userId) === undefined &&
         cp.harness.getBrowserTasks(userId).length === 0 &&
@@ -382,19 +589,16 @@ async function main() {
       },
     );
 
-    // Steering an already completed worker MUST return HTTP 409!
     const steerCompletedRes = await jsonReq(
       `${cp.baseUrl}/api/v1/users/${userId}/workers/${encodeURIComponent(worker1Id)}/steer`,
       { method: "POST", body: JSON.stringify({ instruction: "too late" }) },
     );
-    runner.assert(
-      "steer_completed_worker_returns_409",
-      steerCompletedRes.status === 409,
-      { status: steerCompletedRes.status },
-    );
+    runner.assert("steer_completed_worker_returns_409", steerCompletedRes.status === 409, {
+      status: steerCompletedRes.status,
+    });
 
     // =========================================================================
-    // 6. Mid-Flight Steering (API + Conversational)
+    // 7. Mid-Flight Steering & Mid-Flight Stop (Zero Stale Completion Push!)
     // =========================================================================
     const ack2 = await jsonReq<{ turn: { worker_id?: string; activity_id?: string } }>(
       `${cp.baseUrl}/api/v1/users/${userId}/threads/main/chat`,
@@ -440,13 +644,9 @@ async function main() {
       {
         status: act2Final?.status,
         hasSteeredMainStep: act2Final?.main_steps.some((ms) => ms.kind === "steered"),
-        summarySnippet: act2Final?.summary?.slice(-180),
       },
     );
 
-    // =========================================================================
-    // 7. Mid-Flight Stop (API + Conversational) & Zero Stale Completion Summary!
-    // =========================================================================
     const ack3 = await jsonReq<{ turn: { worker_id?: string; activity_id?: string } }>(
       `${cp.baseUrl}/api/v1/users/${userId}/threads/main/chat`,
       {
@@ -488,7 +688,6 @@ async function main() {
       },
     );
 
-    // Conversational stop ("停掉任务")
     const ack4 = await jsonReq<{ turn: { worker_id?: string } }>(
       `${cp.baseUrl}/api/v1/users/${userId}/threads/main/chat`,
       {
@@ -515,10 +714,55 @@ async function main() {
     );
 
     // =========================================================================
-    // 8. Incognito Isolation (Background Worker from Incognito thread leaves ZERO memory writes!)
+    // 8. Non-OpenAI Provider Automatic Cloud Browser Fallback (in Background Worker!)
+    //    - Foreground stays non-blocking (<1.5s)
+    //    - Worker lazily boots real MicroVM + Chromium Browser Cell in background
+    //    - Reads http://fallback.local/page via browser_navigate + browser_snapshot
     // =========================================================================
-    // Boot real VM now so memory subsystem is active and verifiable on disk
-    await sbx.createSandbox({ sandbox_id: userId, user_id: userId, vcpus: 2, memory_mib: 1024 });
+    mockLlm.setNativeWebSearchEnabled(false);
+    const fbSettings = await jsonReq<{ web_search_mode: string }>(`${cp.baseUrl}/api/v1/settings`);
+    const fbStart = Date.now();
+    const fbAck = await jsonReq<{ turn: { worker_id?: string; activity_id?: string } }>(
+      `${cp.baseUrl}/api/v1/users/${userId}/threads/main/chat`,
+      {
+        method: "POST",
+        body: JSON.stringify({ prompt: "后台调研 http://fallback.local/page 最新页面内容" }),
+      },
+    );
+    const fbAckMs = Date.now() - fbStart;
+    const fbActId = fbAck.data.turn.activity_id ?? "";
+
+    let fbFinal: ActivityRunWithSubagents | null = null;
+    for (let i = 0; i < 80; i++) {
+      const check = await jsonReq<ActivityRunWithSubagents>(
+        `${cp.baseUrl}/api/v1/users/${userId}/activities/${encodeURIComponent(fbActId)}`,
+      );
+      if (check.data.status === "completed" || check.data.status === "failed") {
+        fbFinal = check.data;
+        break;
+      }
+      await sleep(250);
+    }
+    runner.assert(
+      "non_openai_provider_browser_fallback_executes_in_background_worker",
+      fbSettings.data.web_search_mode === "browser_fallback" &&
+        fbAckMs < 1500 &&
+        Boolean(fbFinal && fbFinal.status === "completed") &&
+        Boolean(fbFinal?.subagents[0]?.steps.some((s) => s.kind === "browser")) &&
+        Boolean(fbFinal?.summary?.includes("BROWSER_FALLBACK_CONTENT_OK")),
+      {
+        webSearchMode: fbSettings.data.web_search_mode,
+        fbAckMs,
+        status: fbFinal?.status,
+        steps: fbFinal?.subagents[0]?.steps.map((s) => `${s.kind}:${s.status}`),
+        summarySnippet: fbFinal?.summary?.slice(0, 200),
+      },
+    );
+
+    // =========================================================================
+    // 9. Incognito Isolation (Zero VM memory writes AND Zero host disk persistence!)
+    // =========================================================================
+    mockLlm.setNativeWebSearchEnabled(true);
     await cp.memory.ensureMemoryLayout(userId);
 
     const INCOGNITO_CANARY = "INCOGNITO_WORKER_CANARY_8821";
@@ -550,15 +794,28 @@ async function main() {
       shell: true,
       cmd: `grep -rn '${INCOGNITO_CANARY}' /home/agent/MEMORY.md /home/agent/memory 2>/dev/null || true`,
     });
+    const hostWorkerDiskPath = path.join(workDir, "workers-activities.json");
+    const hostWorkerDiskRaw = fs.existsSync(hostWorkerDiskPath)
+      ? fs.readFileSync(hostWorkerDiskPath, "utf8")
+      : "";
     runner.assert(
-      "incognito_background_worker_leaves_zero_memory_or_episode_writes",
-      incogThread.data.incognito === true && grepIncog.stdout.trim() === "",
-      { incogThreadId: incogThread.data.id, grepOut: grepIncog.stdout.trim() },
+      "incognito_background_worker_leaves_zero_memory_or_host_disk_writes",
+      incogThread.data.incognito === true &&
+        grepIncog.stdout.trim() === "" &&
+        !hostWorkerDiskRaw.includes(INCOGNITO_CANARY) &&
+        !hostWorkerDiskRaw.includes(incogActId),
+      {
+        incogThreadId: incogThread.data.id,
+        grepOut: grepIncog.stdout.trim(),
+        hostDiskContainsCanary: hostWorkerDiskRaw.includes(INCOGNITO_CANARY),
+        hostDiskContainsActId: hostWorkerDiskRaw.includes(incogActId),
+      },
     );
 
     runner.metrics.foreground_ack_ms = ackMs;
     runner.metrics.midflight_progress_ms = progressMs;
     runner.metrics.pure_chat_ping_ms = pingMs;
+    runner.metrics.browser_fallback_ack_ms = fbAckMs;
     runner.metrics.ssrf_urls_blocked = ssrfResults.length;
     runner.finish();
   } catch (err) {
@@ -569,6 +826,7 @@ async function main() {
     await sandboxdProc.stop().catch(() => {});
     await sentinelProc.stop().catch(() => {});
     await cdpProxyProc.stop().catch(() => {});
+    await new Promise<void>((resolve) => fallbackWebSrv.close(() => resolve()));
     try {
       fs.unlinkSync(sentinelSock);
     } catch {}

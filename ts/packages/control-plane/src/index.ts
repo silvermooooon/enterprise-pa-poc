@@ -114,11 +114,12 @@ export interface CDPProxyState {
 export class SandboxdClient {
   constructor(public readonly baseUrl: string) {}
 
-  private async req<T>(method: string, route: string, body?: unknown): Promise<T> {
+  private async req<T>(method: string, route: string, body?: unknown, signal?: AbortSignal): Promise<T> {
     const res = await fetch(`${this.baseUrl}${route}`, {
       method,
       headers: body !== undefined ? { "Content-Type": "application/json" } : undefined,
       body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal,
     });
     const text = await res.text();
     let parsed: unknown;
@@ -176,26 +177,32 @@ export class SandboxdClient {
     return this.req<{ ok: boolean }>("DELETE", `/v1/sandboxes/${encodeURIComponent(id)}`);
   }
 
-  exec(id: string, params: ExecParams) {
-    return this.req<ExecResult>("POST", `/v1/sandboxes/${encodeURIComponent(id)}/exec`, params);
+  exec(id: string, params: ExecParams, signal?: AbortSignal) {
+    return this.req<ExecResult>("POST", `/v1/sandboxes/${encodeURIComponent(id)}/exec`, params, signal);
   }
 
-  writeFile(id: string, filePath: string, content: string | Buffer, mode = 0o644) {
+  writeFile(id: string, filePath: string, content: string | Buffer, mode = 0o644, signal?: AbortSignal) {
     const data_b64 = Buffer.isBuffer(content)
       ? content.toString("base64")
       : Buffer.from(content, "utf8").toString("base64");
-    return this.req<{ written: number }>("POST", `/v1/sandboxes/${encodeURIComponent(id)}/files/write`, {
-      path: filePath,
-      data_b64,
-      mode,
-    });
+    return this.req<{ written: number }>(
+      "POST",
+      `/v1/sandboxes/${encodeURIComponent(id)}/files/write`,
+      {
+        path: filePath,
+        data_b64,
+        mode,
+      },
+      signal,
+    );
   }
 
-  async readFile(id: string, filePath: string): Promise<string> {
+  async readFile(id: string, filePath: string, signal?: AbortSignal): Promise<string> {
     const r = await this.req<{ data_b64: string; size: number }>(
       "POST",
       `/v1/sandboxes/${encodeURIComponent(id)}/files/read`,
       { path: filePath },
+      signal,
     );
     return Buffer.from(r.data_b64, "base64").toString("utf8");
   }
@@ -204,10 +211,15 @@ export class SandboxdClient {
     return this.req<HealthResult>("GET", `/v1/sandboxes/${encodeURIComponent(id)}/health`);
   }
 
-  listDir(id: string, dirPath: string) {
-    return this.req<{ entries: DirEntry[] }>("POST", `/v1/sandboxes/${encodeURIComponent(id)}/files/list`, {
-      path: dirPath,
-    });
+  listDir(id: string, dirPath: string, signal?: AbortSignal) {
+    return this.req<{ entries: DirEntry[] }>(
+      "POST",
+      `/v1/sandboxes/${encodeURIComponent(id)}/files/list`,
+      {
+        path: dirPath,
+      },
+      signal,
+    );
   }
 
   acquireLease(id: string, owner: string, ttlSeconds = 60) {
@@ -236,11 +248,12 @@ export class SandboxdClient {
 export class CDPProxyClient {
   constructor(public readonly baseUrl: string) {}
 
-  private async req<T>(method: string, route: string, body?: unknown): Promise<T> {
+  private async req<T>(method: string, route: string, body?: unknown, signal?: AbortSignal): Promise<T> {
     const res = await fetch(`${this.baseUrl}${route}`, {
       method,
       headers: body !== undefined ? { "Content-Type": "application/json" } : undefined,
       body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal,
     });
     const text = await res.text();
     if (!res.ok) {

@@ -3,7 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
-export type InboxEventSource = "chat" | "schedule" | "follow_up" | "tracking" | "dream" | "webhook";
+export type InboxEventSource = "chat" | "schedule" | "follow_up" | "tracking" | "dream" | "webhook" | "proactive_reply";
 
 export interface InboxEventRecord {
   id: string;

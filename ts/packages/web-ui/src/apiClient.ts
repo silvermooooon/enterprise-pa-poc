@@ -152,10 +152,13 @@ export interface SpaceRecord {
   updated_at?: string;
 }
 
+export type WebSearchMode = "openai_responses_native" | "browser_fallback" | "mock_native";
+
 export interface RuntimeSettings {
   provider: string;
   model: string;
   api_mode: string;
+  web_search_mode?: WebSearchMode;
   base_url: string;
   auto_suspend_seconds: number;
   has_api_key: boolean;
@@ -285,6 +288,7 @@ export interface OverviewResponse {
   browser_tasks?: BrowserTaskInfo[];
   avatar_status?: AvatarStatusState;
   active_workers?: SubAgentWorker[];
+  web_search_mode?: WebSearchMode;
   vnc_ws_url: string | null;
 }
 
@@ -749,9 +753,9 @@ export const apiClient = {
     );
   },
 
-  listFiles(userId: string, dirPath: string): Promise<{ entries: DirEntry[] }> {
-    return reqJson<{ entries: DirEntry[] }>(
-      `/api/v1/users/${encodeURIComponent(userId)}/files?path=${encodeURIComponent(dirPath)}`,
+  listFiles(userId: string, dirPath: string, wake = false): Promise<{ entries: DirEntry[]; vm_cold?: boolean }> {
+    return reqJson<{ entries: DirEntry[]; vm_cold?: boolean }>(
+      `/api/v1/users/${encodeURIComponent(userId)}/files?path=${encodeURIComponent(dirPath)}${wake ? "&wake=1" : ""}`,
     );
   },
 
@@ -778,8 +782,10 @@ export const apiClient = {
     );
   },
 
-  listSpaces(userId: string): Promise<{ spaces: SpaceRecord[] }> {
-    return reqJson<{ spaces: SpaceRecord[] }>(`/api/v1/users/${encodeURIComponent(userId)}/spaces`);
+  listSpaces(userId: string, wake = false): Promise<{ spaces: SpaceRecord[]; vm_cold?: boolean }> {
+    return reqJson<{ spaces: SpaceRecord[]; vm_cold?: boolean }>(
+      `/api/v1/users/${encodeURIComponent(userId)}/spaces${wake ? "?wake=1" : ""}`,
+    );
   },
 
   createSpace(
@@ -931,9 +937,9 @@ export const apiClient = {
   },
 
   // Stage 7: Memory, Dreaming & Tracking APIs
-  getMemoryOverview(userId: string, threadId = "main"): Promise<MemoryOverviewResponse> {
+  getMemoryOverview(userId: string, threadId = "main", wake = false): Promise<MemoryOverviewResponse> {
     return reqJson<MemoryOverviewResponse>(
-      `/api/v1/memory/overview?user_id=${encodeURIComponent(userId)}&thread_id=${encodeURIComponent(threadId)}`,
+      `/api/v1/memory/overview?user_id=${encodeURIComponent(userId)}&thread_id=${encodeURIComponent(threadId)}${wake ? "&wake=1" : ""}`,
     );
   },
 

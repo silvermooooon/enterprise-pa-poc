@@ -1,3 +1,5 @@
+import { extractDomain, sanitizeSearchUrl, type WebSearchMode, type WebSearchResultItem } from "./webfetch.ts";
+
 export interface ToolDef {
   name: string;
   description: string;
@@ -11,6 +13,24 @@ export interface LLMUsage {
 }
 
 export type OpenAIApiMode = "auto" | "responses" | "chat";
+
+export interface NativeWebSearchCall {
+  id: string;
+  status: string;
+  action_type: "search" | "open_page" | "find_in_page" | string;
+  query?: string;
+  url?: string;
+  sources: WebSearchResultItem[];
+}
+
+export interface NativeCitationItem {
+  title: string;
+  url: string;
+  domain: string;
+  snippet: string;
+  start_index?: number;
+  end_index?: number;
+}
 
 export interface ChatMessage {
   role: "system" | "user" | "assistant" | "tool";
@@ -37,13 +57,28 @@ export interface LLMResponse {
   response_id?: string;
   usage?: LLMUsage;
   raw_output_items?: Record<string, unknown>[];
+  /** Native OpenAI Responses API built-in web_search_call items executed server-side. */
+  native_web_search_calls?: NativeWebSearchCall[];
+  /** Native OpenAI Responses API url_citation annotations parsed from message content. */
+  citations?: NativeCitationItem[];
+  /** Set true if the upstream Responses endpoint rejected { type: "web_search" } so caller falls back to browser. */
+  native_web_search_unsupported?: boolean;
+}
+
+export interface LLMCompleteOptions {
+  signal?: AbortSignal;
+  reasoningEffort?: "low" | "medium" | "high";
+  /** Enable OpenAI Responses API built-in { type: "web_search" } tool for this turn. */
+  enableNativeWebSearch?: boolean;
 }
 
 export interface LLMProvider {
   readonly name: string;
   readonly model: string;
   readonly apiMode?: "responses" | "chat" | "mock";
-  complete(messages: ChatMessage[], tools: ToolDef[], opts?: { signal?: AbortSignal }): Promise<LLMResponse>;
+  supportsNativeWebSearch(): boolean;
+  getWebSearchMode(): WebSearchMode;
+  complete(messages: ChatMessage[], tools: ToolDef[], opts?: LLMCompleteOptions): Promise<LLMResponse>;
 }
 
 export const AGENT_TOOLS: ToolDef[] = [
@@ -410,16 +445,33 @@ export class MockLLMProvider implements LLMProvider {
   public readonly name = "mock";
   public readonly model = "mock-react-v1";
   public readonly apiMode = "mock" as const;
+  private nativeWebSearchEnabled: boolean;
 
-  async complete(messages: ChatMessage[], _tools: ToolDef[], opts?: { signal?: AbortSignal }): Promise<LLMResponse> {
+  constructor(opts?: { nativeWebSearchEnabled?: boolean }) {
+    this.nativeWebSearchEnabled = opts?.nativeWebSearchEnabled ?? true;
+  }
+
+  supportsNativeWebSearch(): boolean {
+    return this.nativeWebSearchEnabled;
+  }
+
+  getWebSearchMode(): WebSearchMode {
+    return this.nativeWebSearchEnabled ? "mock_native" : "browser_fallback";
+  }
+
+  setNativeWebSearchEnabled(enabled: boolean): void {
+    this.nativeWebSearchEnabled = enabled;
+  }
+
+  async complete(messages: ChatMessage[], tools: ToolDef[], opts?: LLMCompleteOptions): Promise<LLMResponse> {
     if (opts?.signal?.aborted) {
       throw new Error("Request aborted");
     }
 
-    // Sub-Agent Worker deterministic execution mode (lightweight web_search + web_fetch, zero Chromium!)
+    // Sub-Agent Worker deterministic execution mode (OpenAI Responses native web_search OR Cloud Browser fallback)
     const isWorkerMode = messages[0]?.role === "system" && messages[0].content.includes("[SUBAGENT_WORKER_MODE]");
     if (isWorkerMode) {
-      return this.completeWorkerMode(messages, opts?.signal);
+      return this.completeWorkerMode(messages, tools, opts);
     }
 
     const lastUser = [...messages].reverse().find((m) => m.role === "user")?.content ?? "";
@@ -1054,7 +1106,12 @@ export class MockLLMProvider implements LLMProvider {
     };
   }
 
-  private async completeWorkerMode(messages: ChatMessage[], signal?: AbortSignal): Promise<LLMResponse> {
+  private async completeWorkerMode(
+    messages: ChatMessage[],
+    _tools: ToolDef[],
+    opts?: LLMCompleteOptions,
+  ): Promise<LLMResponse> {
+    const signal = opts?.signal;
     const delayMs = Number(process.env.MOCK_WORKER_STEP_DELAY_MS ?? "450");
     await abortableSleep(Number.isFinite(delayMs) ? delayMs : 450, signal);
 
@@ -1073,61 +1130,148 @@ export class MockLLMProvider implements LLMProvider {
       arguments: args,
     });
 
-    if (step === 0) {
-      const q = isPoe2 ? "流放之路2 宠物升级卷轴 退款回调 官方公告" : taskMsg.replace(/^Task Title:.*\nProfile:.*\nGoal:\s*/s, "").slice(0, 64);
-      return {
-        provider: this.name,
-        model: this.model,
-        content: "Starting initial lightweight web search.",
-        tool_calls: [mkCall("web_search", { query: q, max_results: 5 })],
-      };
-    }
-
-    if (step === 1) {
-      const q2 =
-        steerMsgs.length > 0
-          ? `${isPoe2 ? "流放之路2 " : ""}${steerMsgs[steerMsgs.length - 1].slice(0, 48)}`
-          : isPoe2
-            ? "流放之路2 一代宠物继承 拾取宠物调整 poe2.qq.com"
-            : `${taskMsg.slice(0, 40)} 最新规则 实测`;
-      return {
-        provider: this.name,
-        model: this.model,
-        content: "Running follow-up authoritative search.",
-        tool_calls: [mkCall("web_search", { query: q2, max_results: 5 })],
-      };
-    }
-
-    if (step === 2) {
-      let targetUrl = "https://poe2.qq.com/webplat/info/news_version3/61550/61917/61918/m22869/202612/994289.shtml";
-      if (!isPoe2) {
-        try {
-          const parsed = JSON.parse(toolMsgs[0]?.content ?? "{}") as { results?: Array<{ url?: string }> };
-          if (parsed.results?.[0]?.url) {
-            targetUrl = parsed.results[0].url;
-          }
-        } catch {}
+    // Path B: Non-OpenAI Provider Fallback -> Cloud Browser (browser_navigate + browser_snapshot)
+    if (!opts?.enableNativeWebSearch || !this.nativeWebSearchEnabled) {
+      const goalOnly = taskMsg.includes("Goal:") ? taskMsg.slice(taskMsg.indexOf("Goal:") + 5) : taskMsg;
+      const urlInGoal = /https?:\/\/[^\s"'<>]+/.exec(goalOnly)?.[0] ?? "https://example.com/";
+      if (step === 0) {
+        return {
+          provider: this.name,
+          model: this.model,
+          content: `Current provider does not support OpenAI Responses native web_search; falling back to Cloud Browser for ${urlInGoal}.`,
+          tool_calls: [mkCall("browser_navigate", { url: urlInGoal })],
+        };
       }
+      if (step === 1) {
+        return {
+          provider: this.name,
+          model: this.model,
+          content: "Capturing Cloud Browser page snapshot.",
+          tool_calls: [mkCall("browser_snapshot", {})],
+        };
+      }
+      let snapTitle = "Browser Page";
+      let snapUrl = urlInGoal;
+      let snapText = "";
+      try {
+        const parsed = JSON.parse(toolMsgs[1]?.content ?? "{}") as { title?: string; url?: string; text?: string };
+        snapTitle = parsed.title || snapTitle;
+        snapUrl = parsed.url || snapUrl;
+        snapText = (parsed.text || "").slice(0, 300);
+      } catch {}
       return {
         provider: this.name,
         model: this.model,
-        content: `Fetching primary announcement page ${targetUrl}.`,
-        tool_calls: [mkCall("web_fetch", { url: targetUrl, max_chars: 10000 })],
+        content: [
+          "### 已通过云端浏览器回退完成网页查询",
+          "",
+          `- 访问页面：**${snapTitle}** (\`${snapUrl}\`)`,
+          `- 提取摘要：${snapText.trim() || "已完成页面内容核查"}`,
+        ].join("\n"),
+        tool_calls: [],
       };
     }
 
-    // If user steered mid-flight after step 1, execute one dedicated search for the steering instruction
-    const alreadySearchedSteer =
-      steerMsgs.length > 0 &&
-      toolMsgs.some((m) => m.name === "web_search" && m.content.includes(steerMsgs[steerMsgs.length - 1].slice(0, 10)));
-    if (step === 3 && steerMsgs.length > 0 && !alreadySearchedSteer) {
+    // Path A: Native OpenAI Responses API built-in web_search emulation (0 custom web_search tool calls, 0 Chromium!)
+    const poe2Sources: WebSearchResultItem[] = [
+      {
+        title: "《流放之路：降临》拾取宠物功能调整及退款回调官方公告",
+        url: sanitizeSearchUrl(
+          "https://poe2.qq.com/webplat/info/news_version3/61550/61917/61918/m22869/202612/994289.shtml?utm_source=openai",
+        ),
+        domain: "poe2.qq.com",
+        snippet:
+          "腾讯国服官方公告明确说明：拾取宠物退款回调处理完成后，若玩家申请了拾取宠物退款，相关宠物及附带权益将被回收；流放之路1中抽到的宠物升级卷轴属于一代国服专属拾取宠物升级道具，在《流放之路：降临》（PoE2）中不可直接用于二代宠物升级，但未退款且符合互通条件的基础外观宠物仍按继承规则同步。",
+        published_at: "2026-12-08",
+      },
+      {
+        title: "流放之路2 退款回调后，流放1抽的宠物升级卷轴还能用吗？实测与公告解读",
+        url: sanitizeSearchUrl("https://www.caimogu.cc/post/2535853.html?utm_source=openai"),
+        domain: "www.caimogu.cc",
+        snippet:
+          "社区玩家结合12月最新退款回调公告实测整理：1) PoE1 抽到的宠物升级卷轴（将普通拾取宠升为高级拾取宠）目前仅限《流放之路1》生效，无法在 PoE2 里直接使用；2) 如果在 PoE1 已使用卷轴升级但本次参与了退款回调，对应升级状态会随退款回退；3) PoE2 后续拾取能力将按官方新版方案统一调整。",
+        published_at: "2026-12-09",
+      },
+      {
+        title: "《流放之路：降临》一代资产互通与宠物继承规则 FAQ",
+        url: "https://poe2.qq.com/webplat/info/news_version3/61550/61917/61918/m22869/202611/991042.shtml",
+        domain: "poe2.qq.com",
+        snippet:
+          "官方 FAQ 指出：一代商城购买的常规装饰类宠物与仓库页将逐步同步至《流放之路：降临》，但一代国服特有的功能型道具（含宠物升级卷轴、限时体验卡等）不直接跨代继承为二代可用道具。",
+        published_at: "2026-11-28",
+      },
+      {
+        title: "【流放之路2国服】关于拾取宠物退款回调与一代宠物升级卷轴的客服回复汇总",
+        url: "https://nga.178.com/read.php?tid=42981234",
+        domain: "nga.178.com",
+        snippet:
+          "多位玩家向客服工单核实：最新退款回调后，一代仓库里尚未消耗的宠物升级卷轴仍保留在 PoE1 账号内，不会自动转换为 PoE2 卷轴或点数；若此前已绑定至退款宠物，则以公告补偿方案为准。",
+        published_at: "2026-12-09",
+      },
+    ];
+
+    const genericSources: WebSearchResultItem[] = [
+      {
+        title: `${taskMsg.replace(/^Task Title:.*\nProfile:.*\nGoal:\s*/s, "").slice(0, 42)} — 官方文档与最新规则汇总`,
+        url: "https://example.com/",
+        domain: "example.com",
+        snippet: "权威说明、最新变更记录与核心结论摘要。",
+        published_at: "2026-12-09",
+      },
+    ];
+
+    if (step === 0) {
+      const q1 = isPoe2
+        ? "流放之路2 宠物升级卷轴 退款回调 官方公告"
+        : taskMsg.replace(/^Task Title:.*\nProfile:.*\nGoal:\s*/s, "").slice(0, 64);
+      const q2 = isPoe2
+        ? "流放之路2 一代宠物继承 拾取宠物调整 poe2.qq.com"
+        : `${q1.slice(0, 32)} 最新规则`;
+      const primaryUrl = isPoe2
+        ? "https://poe2.qq.com/webplat/info/news_version3/61550/61917/61918/m22869/202612/994289.shtml"
+        : "https://example.com/";
+      const srcs = isPoe2 ? poe2Sources : genericSources;
+
       return {
         provider: this.name,
         model: this.model,
-        content: "Searching based on mid-flight user steering directive.",
-        tool_calls: [mkCall("web_search", { query: steerMsgs[steerMsgs.length - 1].slice(0, 60), max_results: 4 })],
+        api_mode: "mock",
+        content: "Executed OpenAI Responses native web_search; fetching primary announcement to confirm exact wording.",
+        tool_calls: [mkCall("web_fetch", { url: primaryUrl, max_chars: 10000 })],
+        native_web_search_calls: [
+          {
+            id: "ws_native_1",
+            status: "completed",
+            action_type: "search",
+            query: q1,
+            sources: srcs,
+          },
+          {
+            id: "ws_native_2",
+            status: "completed",
+            action_type: "search",
+            query: q2,
+            sources: srcs,
+          },
+        ],
       };
     }
+
+    // Pace second half briefly so mid-flight UI tests have clean observation window
+    await abortableSleep(Number.isFinite(delayMs) ? delayMs : 450, signal);
+
+    const steerCalls: NativeWebSearchCall[] =
+      steerMsgs.length > 0
+        ? [
+            {
+              id: "ws_native_steer_1",
+              status: "completed",
+              action_type: "search",
+              query: steerMsgs[steerMsgs.length - 1].slice(0, 60),
+              sources: isPoe2 ? poe2Sources.slice(0, 2) : genericSources,
+            },
+          ]
+        : [];
 
     const steerSection =
       steerMsgs.length > 0
@@ -1138,10 +1282,18 @@ export class MockLLMProvider implements LLMProvider {
           ].join("\n")
         : "";
 
+    const citations: NativeCitationItem[] = (isPoe2 ? poe2Sources : genericSources).map((s) => ({
+      title: s.title,
+      url: s.url,
+      domain: s.domain,
+      snippet: s.snippet,
+    }));
+
     if (isPoe2) {
       return {
         provider: this.name,
         model: this.model,
+        api_mode: "mock",
         content: [
           "**直接结论：不能在《流放之路 2》（流放之路：降临）里直接使用。**",
           "",
@@ -1161,22 +1313,27 @@ export class MockLLMProvider implements LLMProvider {
           .filter((l) => l !== undefined)
           .join("\n"),
         tool_calls: [],
+        native_web_search_calls: steerCalls,
+        citations,
       };
     }
 
     return {
       provider: this.name,
       model: this.model,
+      api_mode: "mock",
       content: [
         "### 后台调研汇总已完成",
         "",
-        "已通过轻量网页搜索与原文抓取完成资料核查，核心结论如下：",
+        "已通过内置网页搜索与原文抓取完成资料核查，核心结论如下：",
         "",
         "- 已交叉核验权威来源与最新文档，未启动重型浏览器即完成全部正文读取。",
         `- 任务目标：${taskMsg.replace(/^Task Title:.*\nProfile:.*\nGoal:\s*/s, "").trim().slice(0, 120)}`,
         steerSection,
       ].join("\n"),
       tool_calls: [],
+      native_web_search_calls: steerCalls,
+      citations,
     };
   }
 }
@@ -1193,19 +1350,35 @@ function shouldUseResponsesApi(model: string, mode: OpenAIApiMode): boolean {
   return /^(gpt-[56]|o[1-9])/i.test(model.trim());
 }
 
+interface ResponsesOutputAnnotation {
+  type?: string;
+  url?: string;
+  title?: string;
+  start_index?: number;
+  end_index?: number;
+}
+
 interface ResponsesOutputContentPart {
   type?: string;
   text?: string;
+  annotations?: ResponsesOutputAnnotation[];
 }
 
 interface ResponsesOutputItem extends Record<string, unknown> {
   type?: string;
   id?: string;
+  status?: string;
   call_id?: string;
   name?: string;
   arguments?: string;
   role?: string;
   content?: ResponsesOutputContentPart[] | string;
+  action?: {
+    type?: string;
+    query?: string;
+    url?: string;
+    sources?: Array<{ url?: string; title?: string }>;
+  };
 }
 
 interface ResponsesApiPayload {
@@ -1231,6 +1404,7 @@ export class OpenAICompatibleProvider implements LLMProvider {
   private readonly configuredMode: OpenAIApiMode;
   private readonly baseUrl: string;
   private readonly apiKey: string;
+  private nativeWebSearchDisabled = false;
 
   constructor(opts?: { apiKey?: string; baseUrl?: string; model?: string; apiMode?: OpenAIApiMode }) {
     this.apiKey = opts?.apiKey ?? process.env.OPENAI_API_KEY ?? "";
@@ -1243,9 +1417,17 @@ export class OpenAICompatibleProvider implements LLMProvider {
     }
   }
 
-  async complete(messages: ChatMessage[], tools: ToolDef[], opts?: { signal?: AbortSignal }): Promise<LLMResponse> {
+  supportsNativeWebSearch(): boolean {
+    return this.apiMode === "responses" && !this.nativeWebSearchDisabled;
+  }
+
+  getWebSearchMode(): WebSearchMode {
+    return this.supportsNativeWebSearch() ? "openai_responses_native" : "browser_fallback";
+  }
+
+  async complete(messages: ChatMessage[], tools: ToolDef[], opts?: LLMCompleteOptions): Promise<LLMResponse> {
     if (this.apiMode === "responses") {
-      return this.completeViaResponses(messages, tools, opts?.signal);
+      return this.completeViaResponses(messages, tools, opts);
     }
     return this.completeViaChat(messages, tools, opts?.signal);
   }
@@ -1288,7 +1470,14 @@ export class OpenAICompatibleProvider implements LLMProvider {
     throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
   }
 
-  private async completeViaResponses(messages: ChatMessage[], tools: ToolDef[], signal?: AbortSignal): Promise<LLMResponse> {
+  private async completeViaResponses(
+    messages: ChatMessage[],
+    tools: ToolDef[],
+    opts?: LLMCompleteOptions,
+  ): Promise<LLMResponse> {
+    const signal = opts?.signal;
+    const reasoningEffort = opts?.reasoningEffort;
+    const useNativeWebSearch = Boolean(opts?.enableNativeWebSearch && this.supportsNativeWebSearch());
     // Collect all tool_call_ids that have a matching tool output so we never send orphaned calls/outputs.
     const availableToolOutputIds = new Set<string>();
     for (const m of messages) {
@@ -1360,33 +1549,98 @@ export class OpenAICompatibleProvider implements LLMProvider {
     }
 
     const instructions = leadingSystemParts.join("\n\n").trim();
-    const payload: Record<string, unknown> = {
+    const responsesTools: Record<string, unknown>[] = tools.map((t) => ({
+      type: "function",
+      name: t.name,
+      description: t.description,
+      parameters: t.parameters,
+    }));
+    if (useNativeWebSearch) {
+      responsesTools.push({ type: "web_search" });
+    }
+
+    const buildPayload = (includeReasoning: boolean, includeSources: boolean): Record<string, unknown> => ({
       model: this.model,
       ...(instructions ? { instructions } : {}),
       input,
-      tools: tools.map((t) => ({
-        type: "function",
-        name: t.name,
-        description: t.description,
-        parameters: t.parameters,
-      })),
-      tool_choice: "auto",
-    };
+      ...(responsesTools.length > 0 ? { tools: responsesTools, tool_choice: "auto" } : {}),
+      ...(includeReasoning && reasoningEffort ? { reasoning: { effort: reasoningEffort } } : {}),
+      ...(includeSources && useNativeWebSearch ? { include: ["web_search_call.action.sources"] } : {}),
+    });
 
-    const res = await this.fetchWithRetry(
-      `${this.baseUrl}/responses`,
-      JSON.stringify(payload),
-      "OpenAI Responses API",
-      signal,
-    );
+    let res: Response;
+    try {
+      res = await this.fetchWithRetry(
+        `${this.baseUrl}/responses`,
+        JSON.stringify(buildPayload(true, true)),
+        "OpenAI Responses API",
+        signal,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (useNativeWebSearch && /400.*(?:web_search|unsupported.*tool|unknown.*tool|invalid.*tool.*type)/i.test(msg)) {
+        // Endpoint does not support OpenAI built-in web_search -> disable & signal worker to fall back to Cloud Browser!
+        this.nativeWebSearchDisabled = true;
+        return {
+          content: "",
+          tool_calls: [],
+          provider: this.name,
+          model: this.model,
+          api_mode: "responses",
+          native_web_search_unsupported: true,
+        };
+      }
+      if (/400.*(?:reasoning|include|unsupported|unknown_parameter)/i.test(msg)) {
+        const dropReasoning = /reasoning/i.test(msg);
+        const dropInclude = /include/i.test(msg);
+        res = await this.fetchWithRetry(
+          `${this.baseUrl}/responses`,
+          JSON.stringify(buildPayload(!dropReasoning, !dropInclude)),
+          "OpenAI Responses API",
+          signal,
+        );
+      } else {
+        throw err;
+      }
+    }
 
     const data = (await res.json()) as ResponsesApiPayload;
     const outputItems = Array.isArray(data.output) ? data.output : [];
     const toolCalls: ToolCall[] = [];
     const textParts: string[] = [];
+    const nativeWebSearchCalls: NativeWebSearchCall[] = [];
+    const citations: NativeCitationItem[] = [];
+    const seenCitationKeys = new Set<string>();
 
     for (const item of outputItems) {
-      if (item.type === "function_call") {
+      if (item.type === "web_search_call") {
+        const action = item.action ?? {};
+        const rawSources = Array.isArray(action.sources) ? action.sources : [];
+        const sanitizedSources: WebSearchResultItem[] = [];
+        const seenSrc = new Set<string>();
+        for (const s of rawSources) {
+          if (!s?.url || !/^https?:\/\//i.test(s.url)) continue;
+          const cleanUrl = sanitizeSearchUrl(s.url);
+          const key = cleanUrl.toLowerCase();
+          if (seenSrc.has(key)) continue;
+          seenSrc.add(key);
+          const dom = extractDomain(cleanUrl);
+          sanitizedSources.push({
+            title: s.title?.trim() || dom || cleanUrl,
+            url: cleanUrl,
+            domain: dom,
+            snippet: "",
+          });
+        }
+        nativeWebSearchCalls.push({
+          id: String(item.id ?? `ws_${nativeWebSearchCalls.length + 1}`),
+          status: String(item.status ?? "completed"),
+          action_type: String(action.type ?? "search"),
+          ...(action.query ? { query: String(action.query) } : {}),
+          ...(action.url ? { url: sanitizeSearchUrl(String(action.url)) } : {}),
+          sources: sanitizedSources,
+        });
+      } else if (item.type === "function_call") {
         const callId = String(item.call_id ?? item.id ?? `call_${toolCalls.length + 1}`);
         const name = String(item.name ?? "");
         let args: Record<string, unknown> = {};
@@ -1406,6 +1660,34 @@ export class OpenAICompatibleProvider implements LLMProvider {
           for (const part of item.content) {
             if ((part.type === "output_text" || part.type === "text") && typeof part.text === "string") {
               textParts.push(part.text);
+              for (const ann of part.annotations ?? []) {
+                if (ann.type === "url_citation" && ann.url && /^https?:\/\//i.test(ann.url)) {
+                  const cleanUrl = sanitizeSearchUrl(ann.url);
+                  const key = cleanUrl.toLowerCase();
+                  const snippetCtx =
+                    typeof ann.start_index === "number"
+                      ? part.text
+                          .slice(
+                            Math.max(0, ann.start_index - 140),
+                            Math.min(part.text.length, (ann.end_index ?? ann.start_index) + 140),
+                          )
+                          .replace(/\s+/g, " ")
+                          .trim()
+                      : "";
+                  if (!seenCitationKeys.has(key)) {
+                    seenCitationKeys.add(key);
+                    const dom = extractDomain(cleanUrl);
+                    citations.push({
+                      title: ann.title?.trim() || dom || cleanUrl,
+                      url: cleanUrl,
+                      domain: dom,
+                      snippet: snippetCtx,
+                      start_index: ann.start_index,
+                      end_index: ann.end_index,
+                    });
+                  }
+                }
+              }
             }
           }
         }
@@ -1430,6 +1712,8 @@ export class OpenAICompatibleProvider implements LLMProvider {
       response_id: data.id,
       usage,
       raw_output_items: outputItems,
+      ...(nativeWebSearchCalls.length > 0 ? { native_web_search_calls: nativeWebSearchCalls } : {}),
+      ...(citations.length > 0 ? { citations } : {}),
     };
   }
 
@@ -1470,14 +1754,18 @@ export class OpenAICompatibleProvider implements LLMProvider {
       serializedMessages.push({ role: m.role, content: m.content });
     }
 
-    const payload = {
+    const payload: Record<string, unknown> = {
       model: this.model,
       messages: serializedMessages,
-      tools: tools.map((t) => ({
-        type: "function",
-        function: { name: t.name, description: t.description, parameters: t.parameters },
-      })),
-      tool_choice: "auto",
+      ...(tools.length > 0
+        ? {
+            tools: tools.map((t) => ({
+              type: "function",
+              function: { name: t.name, description: t.description, parameters: t.parameters },
+            })),
+            tool_choice: "auto",
+          }
+        : {}),
     };
 
     const res = await this.fetchWithRetry(

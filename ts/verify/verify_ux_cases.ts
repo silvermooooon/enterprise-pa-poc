@@ -1319,7 +1319,6 @@ async function main() {
     //          + 2-Column Frosted Activity Details Modal
     // =========================================================================
     process.env.MOCK_WORKER_STEP_DELAY_MS = "1100";
-    process.env.WEB_SEARCH_PROVIDER = "mock";
 
     // Switch back to a clean regular thread (create a fresh non-incognito thread so Case 11 chat view is crystal clear)
     await chrome.eval(`(() => {

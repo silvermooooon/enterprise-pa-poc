@@ -32,17 +32,16 @@ SANDBOXD_PID=""
 cleanup() {
   echo ""
   echo "[dev] Stopping all Enterprise PA services..."
-  # Terminate child --vz-worker processes owned by this sandboxd cleanly (prevents stale rootfs.raw locks on restart)
-  if [ -n "${SANDBOXD_PID}" ]; then
-    pkill -TERM -P "${SANDBOXD_PID}" 2>/dev/null || true
-  fi
+  # Terminate child trees (including sandboxd --vz-worker and tsx/node subshell children) cleanly
   for pid in "${PIDS[@]:-}"; do
+    pkill -TERM -P "${pid}" 2>/dev/null || true
     kill -TERM "${pid}" 2>/dev/null || true
   done
   sleep 0.5
-  if [ -n "${SANDBOXD_PID}" ]; then
-    pkill -KILL -P "${SANDBOXD_PID}" 2>/dev/null || true
-  fi
+  for pid in "${PIDS[@]:-}"; do
+    pkill -KILL -P "${pid}" 2>/dev/null || true
+    kill -KILL "${pid}" 2>/dev/null || true
+  done
   wait 2>/dev/null || true
   rm -f "${SENTINEL_UDS}"
 }
