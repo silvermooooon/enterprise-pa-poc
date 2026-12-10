@@ -12,7 +12,7 @@ import {
   type LLMProvider,
   type OpenAIApiMode,
 } from "./llm.ts";
-import { MemoryManager } from "./memory.ts";
+import { HttpError, MemoryManager, validateSandboxFilePath } from "./memory.ts";
 import { QuietOutbox } from "./outbox.ts";
 import { ExternalScheduler, type TimerKind } from "./scheduler.ts";
 import { TrackingManager, type GoalCategory, type NotifyPolicy, type TrackerCheckType, type TrackingKind, type TrackingStatus } from "./tracking.ts";
@@ -351,7 +351,26 @@ export async function startControlPlaneServer(opts: ControlPlaneOptions): Promis
     userId: string,
     sub: string,
     clientType: string,
+    isUserScoped = true,
   ): Promise<boolean> => {
+    // Blocker #1 fix: On /api/v1/users/:userId/* routes, NEVER allow query user_id to override or mismatch :userId
+    const queryUserId = url.searchParams.get("user_id");
+    if (isUserScoped && queryUserId && queryUserId !== userId) {
+      throw new HttpError(403, "Cross-tenant user_id mismatch forbidden");
+    }
+
+    const resolveEffectiveUserId = (bodyUserId?: string): string => {
+      if (isUserScoped) {
+        if (bodyUserId && bodyUserId !== userId) {
+          throw new HttpError(403, "Cross-tenant user_id mismatch forbidden");
+        }
+        return userId;
+      }
+      if (queryUserId && bodyUserId && queryUserId !== bodyUserId) {
+        throw new HttpError(403, "Cross-tenant user_id mismatch forbidden");
+      }
+      return bodyUserId || userId;
+    };
     // Per-user resumable SSE event stream
     if (method === "GET" && sub === "events") {
       handleUserEventsSSE(req, res, url, userId, clientType);
@@ -397,22 +416,27 @@ export async function startControlPlaneServer(opts: ControlPlaneOptions): Promis
     const threadCompactMatch = /^threads\/([^/]+)\/compact$/.exec(sub);
     if (method === "POST" && threadCompactMatch) {
       const threadId = decodeURIComponent(threadCompactMatch[1]);
-      const body = await readJsonBody<{ mode?: "compact" | "reset_handoff" }>(req);
+      const body = await readJsonBody<{ user_id?: string; mode?: "compact" | "reset_handoff" }>(req);
+      const uid = resolveEffectiveUserId(body.user_id);
       const mode = body.mode === "reset_handoff" ? "reset_handoff" : "compact";
-      const compacted = harness.compactThread(userId, threadId, mode);
-      events.publish(userId, "context_compacted", {
-        thread_id: threadId,
-        mode,
-        tokens_before: compacted.result.tokens_before,
-        tokens_after: compacted.result.tokens_after,
-        messages_compacted: compacted.result.messages_compacted,
-      });
-      events.publish(userId, "thread_updated", { thread_id: threadId, action: "compacted" });
+      const compacted = harness.compactThread(uid, threadId, mode);
+      if (compacted.result.compacted) {
+        events.publish(uid, "context_compacted", {
+          thread_id: threadId,
+          mode,
+          tokens_before: compacted.result.tokens_before,
+          tokens_after: compacted.result.tokens_after,
+          messages_compacted: compacted.result.messages_compacted,
+        });
+        events.publish(uid, "thread_updated", { thread_id: threadId, action: "compacted" });
+      }
       sendJson(
         res,
         200,
         {
           ok: true,
+          compacted: compacted.result.compacted,
+          reason: compacted.result.reason,
           thread_id: threadId,
           mode,
           tokens_before: compacted.result.tokens_before,
@@ -478,7 +502,8 @@ export async function startControlPlaneServer(opts: ControlPlaneOptions): Promis
     const threadChatStreamMatch = /^threads\/([^/]+)\/chat\/stream$/.exec(sub);
     if (method === "POST" && threadChatStreamMatch) {
       const threadId = decodeURIComponent(threadChatStreamMatch[1]);
-      const body = await readJsonBody<{ prompt?: string; attachments?: string[] }>(req);
+      const body = await readJsonBody<{ user_id?: string; prompt?: string; attachments?: string[] }>(req);
+      resolveEffectiveUserId(body.user_id);
       const prompt = String(body.prompt ?? "");
       const attachments = Array.isArray(body.attachments) ? body.attachments.map(String) : [];
 
@@ -502,13 +527,25 @@ export async function startControlPlaneServer(opts: ControlPlaneOptions): Promis
       });
 
       try {
-        const result = await harness.runTurnInThread(userId, threadId, prompt, {
-          attachments,
-          signal: ac.signal,
-          onEvent: (evt) => {
-            writeSSE(res, evt.event, evt.data);
+        // Minor #12: Serialize interactive chat turns through EventInbox per-user worker lock
+        // (AsyncLocalStorage re-entrancy guard allows nested tool calls like tracker_check_now without deadlocking)
+        const queued = await inbox.enqueueAndWait(
+          {
+            user_id: userId,
+            source: "chat",
+            title: `Chat (${threadId}): ${prompt.slice(0, 60)}`,
+            payload: { thread_id: threadId },
           },
-        });
+          () =>
+            harness.runTurnInThread(userId, threadId, prompt, {
+              attachments,
+              signal: ac.signal,
+              onEvent: (evt) => {
+                writeSSE(res, evt.event, evt.data);
+              },
+            }),
+        );
+        const result = queued.result!;
         events.publish(userId, "thread_updated", {
           thread_id: threadId,
           turn_id: result.turn_id,
@@ -542,22 +579,46 @@ export async function startControlPlaneServer(opts: ControlPlaneOptions): Promis
     const threadChatSyncMatch = /^threads\/([^/]+)\/chat$/.exec(sub);
     if (method === "POST" && threadChatSyncMatch) {
       const threadId = decodeURIComponent(threadChatSyncMatch[1]);
-      const body = await readJsonBody<{ prompt?: string; attachments?: string[] }>(req);
-      const turn = await harness.runTurnInThread(userId, threadId, String(body.prompt ?? ""), {
-        attachments: Array.isArray(body.attachments) ? body.attachments.map(String) : [],
-      });
-      events.publish(userId, "thread_updated", { thread_id: threadId, turn_id: turn.turn_id });
+      const body = await readJsonBody<{ user_id?: string; prompt?: string; attachments?: string[] }>(req);
+      const uid = resolveEffectiveUserId(body.user_id);
+      const promptStr = String(body.prompt ?? "");
+      const queued = await inbox.enqueueAndWait(
+        {
+          user_id: uid,
+          source: "chat",
+          title: `Chat (${threadId}): ${promptStr.slice(0, 60)}`,
+          payload: { thread_id: threadId },
+        },
+        () =>
+          harness.runTurnInThread(uid, threadId, promptStr, {
+            attachments: Array.isArray(body.attachments) ? body.attachments.map(String) : [],
+          }),
+      );
+      const turn = queued.result!;
+      events.publish(uid, "thread_updated", { thread_id: threadId, turn_id: turn.turn_id });
       sendJson(res, 200, turn, clientType);
       return true;
     }
 
     // Legacy main-thread chat & messages
     if (method === "POST" && sub === "chat") {
-      const body = await readJsonBody<{ prompt?: string; attachments?: string[] }>(req);
-      const turn = await harness.runTurnInThread(userId, "main", String(body.prompt ?? ""), {
-        attachments: Array.isArray(body.attachments) ? body.attachments.map(String) : [],
-      });
-      events.publish(userId, "thread_updated", { thread_id: "main", turn_id: turn.turn_id });
+      const body = await readJsonBody<{ user_id?: string; prompt?: string; attachments?: string[] }>(req);
+      const uid = resolveEffectiveUserId(body.user_id);
+      const promptStr = String(body.prompt ?? "");
+      const queued = await inbox.enqueueAndWait(
+        {
+          user_id: uid,
+          source: "chat",
+          title: `Chat (main): ${promptStr.slice(0, 60)}`,
+          payload: { thread_id: "main" },
+        },
+        () =>
+          harness.runTurnInThread(uid, "main", promptStr, {
+            attachments: Array.isArray(body.attachments) ? body.attachments.map(String) : [],
+          }),
+      );
+      const turn = queued.result!;
+      events.publish(uid, "thread_updated", { thread_id: "main", turn_id: turn.turn_id });
       sendJson(res, 200, turn, clientType);
       return true;
     }
@@ -653,10 +714,16 @@ export async function startControlPlaneServer(opts: ControlPlaneOptions): Promis
       return true;
     }
 
-    // Files list / read / content / write / delete
+    // Files list / read / content / write / delete (all strictly path-validated -> HTTP 400 on escape)
     if (method === "GET" && sub === "files") {
-      const dir = url.searchParams.get("path") || "/home/agent/workspace";
-      sendJson(res, 200, await sandboxd.listDir(userId, dir), clientType);
+      const rawDir = url.searchParams.get("path") || "/home/agent/workspace";
+      const safeDir = validateSandboxFilePath(rawDir, [
+        "/home/agent/workspace",
+        "/home/agent/spaces",
+        "/home/agent/memory",
+        "/home/agent",
+      ]);
+      sendJson(res, 200, await sandboxd.listDir(userId, safeDir), clientType);
       return true;
     }
     if (method === "DELETE" && sub === "files") {
@@ -667,21 +734,23 @@ export async function startControlPlaneServer(opts: ControlPlaneOptions): Promis
       return true;
     }
     if (method === "GET" && (sub === "files/read" || sub === "files/content")) {
-      const fp = url.searchParams.get("path") || "";
-      const content = await sandboxd.readFile(userId, fp);
-      sendJson(res, 200, { path: fp, content }, clientType);
+      const rawFp = url.searchParams.get("path") || "";
+      const safeFp = validateSandboxFilePath(rawFp);
+      const content = await sandboxd.readFile(userId, safeFp);
+      sendJson(res, 200, { path: safeFp, content }, clientType);
       return true;
     }
     if ((method === "POST" && sub === "files/write") || (method === "PUT" && sub === "files/content")) {
-      const body = await readJsonBody<{ path?: string; content?: string }>(req);
-      const fp = String(body.path ?? "");
-      const out = await sandboxd.writeFile(userId, fp, String(body.content ?? ""));
-      events.publish(userId, "file_updated", { action: "saved", path: fp, size: out.written });
-      if (fp === "/home/agent/MEMORY.md" || fp === "/home/agent/SOUL.md" || fp.startsWith("/home/agent/memory/")) {
-        await memory.reindex(userId).catch(() => {});
-        events.publish(userId, "memory_updated", { action: "file_saved", path: fp });
+      const body = await readJsonBody<{ user_id?: string; path?: string; content?: string }>(req);
+      const uid = resolveEffectiveUserId(body.user_id);
+      const safeFp = validateSandboxFilePath(String(body.path ?? ""));
+      const out = await sandboxd.writeFile(uid, safeFp, String(body.content ?? ""));
+      events.publish(uid, "file_updated", { action: "saved", path: safeFp, size: out.written });
+      if (safeFp === "/home/agent/MEMORY.md" || safeFp === "/home/agent/SOUL.md" || safeFp.startsWith("/home/agent/memory/")) {
+        await memory.reindex(uid).catch(() => {});
+        events.publish(uid, "memory_updated", { action: "file_saved", path: safeFp });
       }
-      sendJson(res, 200, { path: fp, ...out }, clientType);
+      sendJson(res, 200, { path: safeFp, ...out }, clientType);
       return true;
     }
 
@@ -735,7 +804,7 @@ export async function startControlPlaneServer(opts: ControlPlaneOptions): Promis
         trust_tier?: "user_explicit" | "verified_system" | "external_untrusted";
         replace?: boolean;
       }>(req);
-      const uid = body.user_id || userId;
+      const uid = resolveEffectiveUserId(body.user_id);
       await harness.ensureWorkspaceBootstrapped(uid);
       const out = await memory.writeMemoryNote(uid, {
         scope: body.scope,
@@ -760,17 +829,35 @@ export async function startControlPlaneServer(opts: ControlPlaneOptions): Promis
     }
 
     if (method === "DELETE" && sub === "memory/note") {
+      // Blocker #3: Always validate ?path=... strictly via validateMemoryPath BEFORE anything else
+      // (check raw query string too so encoded %2e%2e / %2f / %5c is caught explicitly -> HTTP 400!)
+      const rawPathMatch = /(?:^|&)path=([^&]*)/.exec(url.search.replace(/^\?/, ""));
+      if (rawPathMatch !== null || url.searchParams.has("path")) {
+        const rawEncodedPath = rawPathMatch ? rawPathMatch[1] : "";
+        if (/%(?:2e|2f|5c|00)/i.test(rawEncodedPath)) {
+          throw new HttpError(400, `Encoded path traversal rejected: ${rawEncodedPath}`);
+        }
+        const pathParam = url.searchParams.get("path") ?? "";
+        await harness.ensureWorkspaceBootstrapped(userId);
+        const out = await memory.forgetMemoryPath(userId, pathParam);
+        events.publish(userId, "memory_updated", { action: "note_deleted", target: pathParam });
+        sendJson(res, 200, out, clientType);
+        return true;
+      }
+      const factParam = url.searchParams.get("fact") ?? "";
+      if (!factParam.trim()) {
+        throw new HttpError(400, "Missing required query parameter: path or fact");
+      }
       await harness.ensureWorkspaceBootstrapped(userId);
-      const target = url.searchParams.get("path") || url.searchParams.get("fact") || "";
-      const out = await memory.forgetMemory(userId, target);
-      events.publish(userId, "memory_updated", { action: "note_deleted", target });
+      const out = await memory.forgetMemory(userId, factParam);
+      events.publish(userId, "memory_updated", { action: "note_deleted", target: factParam });
       sendJson(res, 200, out, clientType);
       return true;
     }
 
     if (method === "POST" && sub === "memory/import") {
       const body = await readJsonBody<{ user_id?: string; text?: string; source_name?: string }>(req);
-      const uid = body.user_id || userId;
+      const uid = resolveEffectiveUserId(body.user_id);
       await harness.ensureWorkspaceBootstrapped(uid);
       const out = await memory.importMemory(uid, String(body.text ?? ""), body.source_name);
       events.publish(uid, "memory_updated", { action: "imported", imported_facts: out.imported_facts });
@@ -780,7 +867,7 @@ export async function startControlPlaneServer(opts: ControlPlaneOptions): Promis
 
     if (method === "POST" && sub === "memory/reset") {
       const body = await readJsonBody<{ user_id?: string }>(req);
-      const uid = body.user_id || userId;
+      const uid = resolveEffectiveUserId(body.user_id);
       await harness.ensureWorkspaceBootstrapped(uid);
       const out = await memory.resetMemory(uid);
       outbox.clearUserFingerprints(uid);
@@ -792,7 +879,7 @@ export async function startControlPlaneServer(opts: ControlPlaneOptions): Promis
 
     if (method === "POST" && sub === "memory/reindex") {
       const body = await readJsonBody<{ user_id?: string }>(req);
-      const uid = body.user_id || userId;
+      const uid = resolveEffectiveUserId(body.user_id);
       await harness.ensureWorkspaceBootstrapped(uid);
       const idx = await memory.reindex(uid);
       events.publish(uid, "memory_updated", { action: "reindexed", stats: idx.stats });
@@ -802,7 +889,7 @@ export async function startControlPlaneServer(opts: ControlPlaneOptions): Promis
 
     if (method === "POST" && sub === "memory/dream") {
       const body = await readJsonBody<{ user_id?: string; trigger?: "manual" | "auto" | "scheduled"; force?: boolean }>(req);
-      const uid = body.user_id || userId;
+      const uid = resolveEffectiveUserId(body.user_id);
       const entry = await dreaming.runDream(uid, {
         trigger: body.trigger ?? "manual",
         force: body.force ?? true,
@@ -875,7 +962,7 @@ export async function startControlPlaneServer(opts: ControlPlaneOptions): Promis
         linked_memory_paths?: string[];
         linked_space_slugs?: string[];
       }>(req);
-      const uid = body.user_id || userId;
+      const uid = resolveEffectiveUserId(body.user_id);
       const created = await tracking.create({
         user_id: uid,
         kind: body.kind === "goal" ? "goal" : "tracking",
@@ -900,7 +987,7 @@ export async function startControlPlaneServer(opts: ControlPlaneOptions): Promis
     if (method === "POST" && trackingCheckMatch) {
       const trackerId = decodeURIComponent(trackingCheckMatch[1]);
       const body = await readJsonBody<{ user_id?: string; dedup_key?: string }>(req);
-      const uid = body.user_id || userId;
+      const uid = resolveEffectiveUserId(body.user_id);
       const out = await tracking.checkNow(uid, trackerId, {
         dedup_key: body.dedup_key,
         promptExecutor: async (p) => (await harness.runTurn(uid, p)).reply,
@@ -913,6 +1000,7 @@ export async function startControlPlaneServer(opts: ControlPlaneOptions): Promis
     if (method === "PATCH" && trackingIdMatch) {
       const id = decodeURIComponent(trackingIdMatch[1]);
       const body = await readJsonBody<{
+        user_id?: string;
         title?: string;
         description?: string;
         criteria?: string;
@@ -927,7 +1015,8 @@ export async function startControlPlaneServer(opts: ControlPlaneOptions): Promis
         linked_memory_paths?: string[];
         linked_space_slugs?: string[];
       }>(req);
-      const updated = await tracking.update(id, body);
+      const uid = resolveEffectiveUserId(body.user_id);
+      const updated = await tracking.update(uid, id, body);
       if (!updated) {
         sendJson(res, 404, { error: `Tracking item ${id} not found` }, clientType);
         return true;
@@ -937,7 +1026,61 @@ export async function startControlPlaneServer(opts: ControlPlaneOptions): Promis
     }
     if (method === "DELETE" && trackingIdMatch) {
       const id = decodeURIComponent(trackingIdMatch[1]);
-      const ok = await tracking.delete(id);
+      const ok = await tracking.delete(userId, id);
+      if (!ok) {
+        sendJson(res, 404, { error: `Tracking item ${id} not found` }, clientType);
+        return true;
+      }
+      sendJson(res, 200, { ok }, clientType);
+      return true;
+    }
+
+    // User-scoped schedules / cron routes (strict cross-tenant ownership enforcement)
+    const userSchedTrigMatch = /^(?:schedules|cron)\/([^/]+)\/(?:trigger|run)$/.exec(sub);
+    if (method === "POST" && userSchedTrigMatch) {
+      const id = decodeURIComponent(userSchedTrigMatch[1]);
+      sendJson(res, 200, await scheduler.triggerNow(id, userId), clientType);
+      return true;
+    }
+    const userSchedIdMatch = /^(?:schedules|cron)\/([^/]+)$/.exec(sub);
+    if (method === "PATCH" && userSchedIdMatch) {
+      const id = decodeURIComponent(userSchedIdMatch[1]);
+      const body = await readJsonBody<{
+        user_id?: string;
+        name?: string;
+        prompt?: string;
+        delay_ms?: number;
+        interval_ms?: number;
+        idle_suspend_ms?: number;
+        enabled?: boolean;
+        paused?: boolean;
+      }>(req);
+      const uid = resolveEffectiveUserId(body.user_id);
+      const updated = scheduler.update(id, body, uid);
+      if (!updated) {
+        sendJson(res, 404, { error: `Schedule ${id} not found` }, clientType);
+        return true;
+      }
+      events.publish(updated.user_id, "schedule_run", {
+        kind: "updated",
+        schedule_id: updated.id,
+        schedule_name: updated.name,
+        enabled: updated.enabled,
+      });
+      sendJson(res, 200, updated, clientType);
+      return true;
+    }
+    if (method === "DELETE" && userSchedIdMatch) {
+      const id = decodeURIComponent(userSchedIdMatch[1]);
+      const existing = scheduler.get(id);
+      const ok = scheduler.delete(id, userId);
+      if (!ok) {
+        sendJson(res, 404, { error: `Schedule ${id} not found` }, clientType);
+        return true;
+      }
+      if (existing) {
+        events.publish(existing.user_id, "schedule_run", { kind: "deleted", schedule_id: id });
+      }
       sendJson(res, 200, { ok }, clientType);
       return true;
     }
@@ -1220,7 +1363,7 @@ export async function startControlPlaneServer(opts: ControlPlaneOptions): Promis
       if (userMatch) {
         const userId = decodeURIComponent(userMatch[1]);
         const sub = userMatch[2];
-        const handled = await handleUserSubRoute(req, res, url, method, userId, sub, clientType);
+        const handled = await handleUserSubRoute(req, res, url, method, userId, sub, clientType, true);
         if (handled) return;
       }
 
@@ -1230,7 +1373,16 @@ export async function startControlPlaneServer(opts: ControlPlaneOptions): Promis
           pathname,
         );
       if (unscopedUserSub) {
-        const handled = await handleUserSubRoute(req, res, url, method, defaultUserId, unscopedUserSub[1], clientType);
+        const handled = await handleUserSubRoute(
+          req,
+          res,
+          url,
+          method,
+          defaultUserId,
+          unscopedUserSub[1],
+          clientType,
+          false,
+        );
         if (handled) return;
       }
 
@@ -1335,13 +1487,15 @@ export async function startControlPlaneServer(opts: ControlPlaneOptions): Promis
       }
       const trigMatch = /^\/api\/(?:schedules|cron)\/([^/]+)\/(?:trigger|run)$/.exec(pathname);
       if (method === "POST" && trigMatch) {
-        sendJson(res, 200, await scheduler.triggerNow(decodeURIComponent(trigMatch[1])), clientType);
+        const owner = url.searchParams.get("user_id") ?? undefined;
+        sendJson(res, 200, await scheduler.triggerNow(decodeURIComponent(trigMatch[1]), owner), clientType);
         return;
       }
       const schedIdMatch = /^\/api\/(?:schedules|cron)\/([^/]+)$/.exec(pathname);
       if (method === "PATCH" && schedIdMatch) {
         const id = decodeURIComponent(schedIdMatch[1]);
         const body = await readJsonBody<{
+          user_id?: string;
           name?: string;
           prompt?: string;
           delay_ms?: number;
@@ -1350,7 +1504,8 @@ export async function startControlPlaneServer(opts: ControlPlaneOptions): Promis
           enabled?: boolean;
           paused?: boolean;
         }>(req);
-        const updated = scheduler.update(id, body);
+        const owner = url.searchParams.get("user_id") ?? body.user_id ?? undefined;
+        const updated = scheduler.update(id, body, owner);
         if (!updated) {
           sendJson(res, 404, { error: `Schedule ${id} not found` }, clientType);
           return;
@@ -1366,8 +1521,9 @@ export async function startControlPlaneServer(opts: ControlPlaneOptions): Promis
       }
       if (method === "DELETE" && schedIdMatch) {
         const id = decodeURIComponent(schedIdMatch[1]);
+        const owner = url.searchParams.get("user_id") ?? undefined;
         const existing = scheduler.get(id);
-        const ok = scheduler.delete(id);
+        const ok = scheduler.delete(id, owner);
         if (ok && existing) {
           events.publish(existing.user_id, "schedule_run", { kind: "deleted", schedule_id: id });
         }
@@ -1377,6 +1533,10 @@ export async function startControlPlaneServer(opts: ControlPlaneOptions): Promis
 
       sendJson(res, 404, { error: `Route not found: ${method} ${rawPathname}` }, clientType);
     } catch (err) {
+      if (err instanceof HttpError) {
+        sendJson(res, err.statusCode, { error: err.message }, clientType);
+        return;
+      }
       sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) }, clientType);
     }
   });

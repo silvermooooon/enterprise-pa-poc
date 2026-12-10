@@ -450,6 +450,25 @@ export class MockLLMProvider implements LLMProvider {
       };
     }
 
+    // Pattern M6: Re-entrant tracker check tool call (verifies EventInbox non-deadlock!)
+    const reentrantMatch = /REENTRANT_TRACKER_CHECK\s+([a-zA-Z0-9_-]+)/i.exec(lastUser);
+    if (reentrantMatch) {
+      if (step === 0) {
+        return {
+          provider: this.name,
+          model: this.model,
+          content: `Checking tracker ${reentrantMatch[1]} re-entrantly.`,
+          tool_calls: [mkCall("tracker_check_now", { id: reentrantMatch[1] })],
+        };
+      }
+      return {
+        provider: this.name,
+        model: this.model,
+        content: `REENTRANT_TRACKER_CHECK_OK: ${toolResults[0]?.content?.slice(0, 200) ?? "ok"}`,
+        tool_calls: [],
+      };
+    }
+
     // Pattern 1: Data analysis + script + Markdown report + HTML Space preview (verify_05 turn 1 & UX Case 1)
     if (
       /analy[sz]|sales\.json|html.*preview|\bspace\b|分析.*销售|销售数据|空间看板/i.test(lastUser) &&

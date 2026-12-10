@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -39,6 +40,7 @@ export class EventInbox {
   private queuesByUser = new Map<string, QueuedWork[]>();
   private activeUsers = new Set<string>();
   private seenDedupKeys = new Map<string, string>(); // `${userId}:${dedupKey}` -> eventId
+  private activeContext = new AsyncLocalStorage<string>();
 
   constructor(private readonly storePath?: string) {
     this.load();
@@ -124,6 +126,33 @@ export class EventInbox {
     this.trimHistory();
     this.persist();
 
+    // Blocker #4 fix: Re-entrant execution within the same user's active EventInbox worker runs inline
+    // instead of deadlocking behind its own per-user lock (e.g., cron/chat/prompt tracker calling tracker_check_now).
+    if (this.activeContext.getStore() === input.user_id) {
+      record.status = "processing";
+      record.started_at = new Date().toISOString();
+      this.persist();
+      try {
+        const out = await handler();
+        record.status = "done";
+        record.finished_at = new Date().toISOString();
+        record.result_summary =
+          typeof out === "string"
+            ? out.slice(0, 180)
+            : out && typeof out === "object"
+              ? JSON.stringify(out).slice(0, 180)
+              : "ok";
+        this.persist();
+        return { event: record, deduplicated: false, result: out };
+      } catch (err) {
+        record.status = "failed";
+        record.finished_at = new Date().toISOString();
+        record.error = err instanceof Error ? err.message : String(err);
+        this.persist();
+        throw err;
+      }
+    }
+
     const result = await new Promise<T>((resolve, reject) => {
       let q = this.queuesByUser.get(input.user_id);
       if (!q) {
@@ -156,7 +185,7 @@ export class EventInbox {
         item.record.started_at = new Date().toISOString();
         this.persist();
         try {
-          const out = await item.handler();
+          const out = await this.activeContext.run(userId, () => item.handler());
           item.record.status = "done";
           item.record.finished_at = new Date().toISOString();
           item.record.result_summary =

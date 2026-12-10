@@ -29,7 +29,7 @@ This document specifies the strictly decoupled, platform-agnostic Backend API ex
 - `POST /api/v1/users/:userId/threads` (alias `POST /api/v1/threads`) `{ title?, incognito?: boolean }` → `ThreadSummary` (`incognito: true` guarantees zero memory writes and exclusion from Dreaming)
 - `PATCH /api/v1/users/:userId/threads/:threadId` (alias `PATCH /api/v1/threads/:threadId`) `{ title?, pinned?, archived?, unread_count? }` → `ThreadSummary`
 - `DELETE /api/v1/users/:userId/threads/:threadId` (alias `DELETE /api/v1/threads/:threadId`) → `{ ok }`
-- `POST /api/v1/users/:userId/threads/:threadId/compact` (alias `POST /api/v1/threads/:threadId/compact`) `{ mode?: "compact" | "reset_handoff" }` → `{ ok, tokens_before, tokens_after, messages_compacted, summary, working_context, turn }`
+- `POST /api/v1/users/:userId/threads/:threadId/compact` (alias `POST /api/v1/threads/:threadId/compact`) `{ mode?: "compact" | "reset_handoff" }` → `{ ok, compacted, reason?, tokens_before, tokens_after, messages_compacted, summary, working_context, turn }` (never inflates tokens on already-short threads)
 - `GET /api/v1/users/:userId/threads/:threadId/messages` → `{ thread, turns: StructuredTurn[], messages }`
 - `POST /api/v1/users/:userId/threads/:threadId/chat` `{ prompt, attachments? }` → `AgentTurnResult` (synchronous JSON)
 - `POST /api/v1/users/:userId/chat/abort` (alias `POST /api/v1/chat/abort`) `{ thread_id? }` → `{ ok, aborted }`
@@ -86,10 +86,10 @@ This document specifies the strictly decoupled, platform-agnostic Backend API ex
 - `DELETE /api/v1/cron/:id` (alias `DELETE /api/v1/schedules/:id`) → `{ ok }`
 
 ### Multi-Tier Memory & Offline Dreaming (`/api/v1/memory/*`)
-- `GET /api/v1/memory/overview?user_id=...` → `{ soul, memory_md: { lines, bytes, max_lines: 200, max_bytes: 25600 }, counts, broken_links, files, last_dream, dream_in_progress, dream_config, working_context }`
+- `GET /api/v1/memory/overview?user_id=...` → `{ soul, memory_md: { lines, bytes, size, max_lines: 200, max_bytes: 25600 }, counts, broken_links, files, last_dream, dream_in_progress, dream_config, working_context }`
 - `GET /api/v1/memory/search?user_id=...&q=...` → `{ query, hits: MemorySearchHit[] }` (hybrid BM25 + salience + recency)
-- `POST /api/v1/memory/note` `{ user_id?, scope?, category?, path?, title?, content, evidence?, traps?, salience?, trust_tier?, replace? }` → `{ ok, path, sanitized_warnings? }`
-- `DELETE /api/v1/memory/note?user_id=...&path=...` → `{ ok, removed_paths, updated_paths }`
+- `POST /api/v1/memory/note` `{ scope?, category?, path?, title?, content, evidence?, traps?, salience?, trust_tier?, replace? }` → `{ ok, path, sanitized_warnings? }` (strict HTTP 400 on path traversal / `%2e%2e` / untrusted SOUL/rule writes; HTTP 403 on cross-tenant `user_id` mismatch)
+- `DELETE /api/v1/memory/note?user_id=...&path=...` (or `?fact=...`) → `{ ok, removed_paths, updated_paths }` (strict HTTP 400 on path traversal / `%2e%2e`)
 - `POST /api/v1/memory/import` `{ user_id?, text, source_name? }` → `{ ok, imported_facts, skipped_transient, skipped_sensitive, note_path, index_stats }`
 - `POST /api/v1/memory/reset` `{ user_id? }` → Muse-parity path-traversal-guarded reset of `MEMORY.md` & `memory/*` (preserving `SOUL.md`, workspace files, spaces, chats, goals) + reindex
 - `POST /api/v1/memory/reindex` `{ user_id? }` → `{ ok, stats, broken_links }`

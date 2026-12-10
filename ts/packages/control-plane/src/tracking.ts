@@ -1,10 +1,73 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import net from "node:net";
 import path from "node:path";
 import type { EventInbox } from "./inbox.ts";
 import type { SandboxdClient } from "./index.ts";
-import { TRACKING_DIR, TRACKING_INDEX_PATH, type MemoryManager } from "./memory.ts";
+import { HttpError, TRACKING_DIR, TRACKING_INDEX_PATH, type MemoryManager } from "./memory.ts";
 import type { OutboxDisposition, OutboxRecord, QuietOutbox } from "./outbox.ts";
+
+/**
+ * Major #5 SSRF Defense: Validate tracker URL targets before execution.
+ * Rejects non-HTTP(S) schemes, loopback, link-local / cloud IMDS (169.254.0.0/16),
+ * RFC1918 private ranges, IPv6 ULA/loopback, and localhost/*.local hostnames.
+ */
+export function validateSafeTrackerUrl(rawUrl: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new HttpError(400, `Invalid tracker URL: ${rawUrl}`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new HttpError(400, `SSRF blocked: unsupported URL scheme ${parsed.protocol}`);
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (
+    !host ||
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host === "metadata.google.internal" ||
+    host === "0.0.0.0" ||
+    host === "::" ||
+    host === "::1"
+  ) {
+    throw new HttpError(400, `SSRF blocked: forbidden host ${host}`);
+  }
+
+  const ipVersion = net.isIP(host);
+  if (ipVersion === 4) {
+    const parts = host.split(".").map(Number);
+    const [a, b] = parts;
+    const isPrivateOrReserved =
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 100 && b >= 64 && b <= 127);
+    if (isPrivateOrReserved) {
+      throw new HttpError(400, `SSRF blocked: private/reserved IPv4 ${host}`);
+    }
+  } else if (ipVersion === 6) {
+    if (
+      host === "::1" ||
+      host === "::" ||
+      host.startsWith("fe80:") ||
+      host.startsWith("fc") ||
+      host.startsWith("fd") ||
+      host.startsWith("::ffff:127.") ||
+      host.startsWith("::ffff:10.") ||
+      host.startsWith("::ffff:169.254.") ||
+      host.startsWith("::ffff:192.168.")
+    ) {
+      throw new HttpError(400, `SSRF blocked: private/reserved IPv6 ${host}`);
+    }
+  }
+  return parsed;
+}
 
 export type TrackingKind = "tracking" | "goal";
 export type TrackingStatus = "active" | "needs_attention" | "paused" | "completed";
@@ -224,6 +287,9 @@ export class TrackingManager {
     linked_memory_paths?: string[];
     linked_space_slugs?: string[];
   }): Promise<TrackingItem> {
+    if (input.kind === "tracking" && input.check_type === "url" && input.check_target) {
+      validateSafeTrackerUrl(input.check_target);
+    }
     this.ensureDefaultItems(input.user_id);
     const now = new Date().toISOString();
     const prefix = input.kind === "tracking" ? "trk" : "goal";
@@ -267,6 +333,7 @@ export class TrackingManager {
   }
 
   async update(
+    userId: string,
     id: string,
     patch: Partial<{
       title: string;
@@ -286,6 +353,14 @@ export class TrackingManager {
   ): Promise<TrackingItem | undefined> {
     const item = this.items.get(id);
     if (!item) return undefined;
+    if (item.user_id !== userId) {
+      throw new HttpError(403, `Cross-tenant tracking update forbidden for ${id}`);
+    }
+    const nextCheckType = patch.check_type ?? item.check_type;
+    const nextCheckTarget = typeof patch.check_target === "string" ? patch.check_target : item.check_target;
+    if (item.kind === "tracking" && nextCheckType === "url" && nextCheckTarget) {
+      validateSafeTrackerUrl(nextCheckTarget);
+    }
     const prevStatus = item.status;
 
     if (typeof patch.title === "string" && patch.title.trim()) item.title = patch.title.trim();
@@ -318,9 +393,12 @@ export class TrackingManager {
     return item;
   }
 
-  async delete(id: string): Promise<boolean> {
+  async delete(userId: string, id: string): Promise<boolean> {
     const existing = this.items.get(id);
     if (!existing) return false;
+    if (existing.user_id !== userId) {
+      throw new HttpError(403, `Cross-tenant tracking delete forbidden for ${id}`);
+    }
     this.items.delete(id);
     this.persist();
     try {
@@ -350,8 +428,11 @@ export class TrackingManager {
     opts?: { dedup_key?: string; promptExecutor?: (prompt: string) => Promise<string> },
   ): Promise<{ deduplicated: boolean; result?: TrackerCheckResult }> {
     const item = this.items.get(trackerId);
-    if (!item || item.user_id !== userId) {
-      throw new Error(`Tracker ${trackerId} not found for ${userId}`);
+    if (!item) {
+      throw new HttpError(404, `Tracker ${trackerId} not found`);
+    }
+    if (item.user_id !== userId) {
+      throw new HttpError(403, `Cross-tenant tracker check forbidden for ${trackerId}`);
     }
 
     const queued = await this.inbox.enqueueAndWait<TrackerCheckResult>(
@@ -411,8 +492,31 @@ export class TrackingManager {
           }
           observedValue = execRes.stdout.trim();
         } else if (checkType === "url" && target) {
-          const r = await fetch(target);
-          observedValue = `HTTP ${r.status}: ${(await r.text()).slice(0, 300).trim()}`;
+          // Major #5 fix: NEVER execute host-side fetch() (SSRF).
+          // Validate URL against SSRF rules AND execute strictly inside the user's air-gapped MicroVM
+          // (routing through Sentinel egress proxy when configured, preserving hardware air-gap!).
+          const safeUrl = validateSafeTrackerUrl(target);
+          const vmFetchScript = `
+const url = ${JSON.stringify(safeUrl.toString())};
+fetch(url, { signal: AbortSignal.timeout(8000) })
+  .then(async (r) => {
+    const body = (await r.text()).slice(0, 300).trim();
+    console.log("HTTP " + r.status + ": " + body);
+  })
+  .catch((e) => {
+    console.error(String(e && e.message ? e.message : e));
+    process.exit(1);
+  });
+`;
+          const execRes = await this.sandboxd.exec(userId, {
+            cmd: "node",
+            args: ["-e", vmFetchScript],
+            cwd: "/home/agent/workspace",
+          });
+          if (execRes.exit_code !== 0) {
+            throw new Error(execRes.stderr.trim() || `url check failed in sandbox (exit=${execRes.exit_code})`);
+          }
+          observedValue = execRes.stdout.trim();
         } else if (checkType === "prompt" && promptExecutor) {
           observedValue = (await promptExecutor(target || item.criteria || item.title)).trim();
         } else {

@@ -5,6 +5,7 @@ import type { SandboxdClient } from "./index.ts";
 import {
   DREAM_DIARY_PATH,
   EPISODES_DIR,
+  HttpError,
   MEMORY_MAX_BYTES,
   MEMORY_MAX_LINES,
   MEMORY_MD_PATH,
@@ -56,6 +57,7 @@ export interface DreamDiaryEntry {
   memory_md_lines_after: number;
   memory_md_bytes_after: number;
   abstraction_ratio: number;
+  wiki_condensed_count: number;
   snapshot_dir: string;
   rolled_back?: boolean;
   rolled_back_at?: string;
@@ -710,12 +712,59 @@ console.log(JSON.stringify({
       wikiMap[WIKI_INDEX_PATH] = wikiIndexBody;
       modifiedFiles.set(WIKI_INDEX_PATH, wikiIndexBody);
 
-      // Abstraction ratio guard
+      // Abstraction ratio guard (Minor #8): actively condense verbose wiki pages if wiki > 0.85x raw source bytes
       const sourceBytes =
         Object.values(notesMap).reduce((s, c) => s + Buffer.byteLength(c, "utf8"), 0) +
         Object.values(gathered.episodes).reduce((s, c) => s + Buffer.byteLength(c, "utf8"), 0);
-      const wikiBytes = Object.values(wikiMap).reduce((s, c) => s + Buffer.byteLength(c, "utf8"), 0);
-      const abstractionRatio = Number((wikiBytes / Math.max(256, sourceBytes)).toFixed(2));
+      const calcWikiBytes = () => Object.values(wikiMap).reduce((s, c) => s + Buffer.byteLength(c, "utf8"), 0);
+      let wikiBytes = calcWikiBytes();
+      let abstractionRatio = Number((wikiBytes / Math.max(256, sourceBytes)).toFixed(2));
+      let wikiCondensedCount = 0;
+
+      if (abstractionRatio > 0.85) {
+        const candidatePaths = Object.keys(wikiMap)
+          .filter((p) => p !== WIKI_INDEX_PATH && p.endsWith(".md"))
+          .sort((a, b) => Buffer.byteLength(wikiMap[b] ?? "", "utf8") - Buffer.byteLength(wikiMap[a] ?? "", "utf8"));
+
+        for (const wp of candidatePaths) {
+          if (abstractionRatio <= 0.85) break;
+          const orig = wikiMap[wp] ?? "";
+          const origLines = orig.split("\n");
+          if (origLines.length <= 12 && orig.length <= 600) continue;
+
+          const kept: string[] = [];
+          let bulletCount = 0;
+          for (const line of origLines) {
+            const t = line.trim();
+            if (!t) {
+              if (kept[kept.length - 1] !== "") kept.push("");
+              continue;
+            }
+            if (t.startsWith("#") || t.startsWith("- **") || t.startsWith(">")) {
+              kept.push(line);
+              continue;
+            }
+            if (t.includes("[[") || /corrected|verified|rule/i.test(t)) {
+              kept.push(line.length > 140 ? `${line.slice(0, 137)}...` : line);
+              bulletCount += 1;
+              continue;
+            }
+            if (bulletCount < 10) {
+              kept.push(line.length > 120 ? `${line.slice(0, 117)}...` : line);
+              bulletCount += 1;
+            }
+          }
+          const condensed = kept.join("\n").trimEnd() + "\n";
+          if (Buffer.byteLength(condensed, "utf8") < Buffer.byteLength(orig, "utf8")) {
+            wikiMap[wp] = condensed;
+            modifiedFiles.set(wp, condensed);
+            wikiPagesUpdated.add(wp);
+            wikiCondensedCount += 1;
+            wikiBytes = calcWikiBytes();
+            abstractionRatio = Number((wikiBytes / Math.max(256, sourceBytes)).toFixed(2));
+          }
+        }
+      }
 
       // =====================================================================
       // PHASE 5: Final Hygiene Scrub, Persist, Mark Episodes, Diary & Reindex
@@ -779,6 +828,7 @@ console.log(JSON.stringify({
         memory_md_lines_after: memoryMdLinesAfter,
         memory_md_bytes_after: memoryMdBytesAfter,
         abstraction_ratio: abstractionRatio,
+        wiki_condensed_count: wikiCondensedCount,
         snapshot_dir: snapshotDir,
         summary,
       };
@@ -835,9 +885,12 @@ console.log("OK");
   /**
    * Surgical 1-click rollback of a Dreaming pass from its pre-dream snapshot.
    */
-  async rollbackDream(userId: string, dreamId: string): Promise<{ ok: boolean; dream_id: string; restored_files: string[] }> {
+  async rollbackDream(
+    userId: string,
+    dreamId: string,
+  ): Promise<{ ok: boolean; dream_id: string; restored_files: string[]; reset_episodes_count: number }> {
     if (!/^dream_[a-zA-Z0-9_-]+$/.test(dreamId)) {
-      throw new Error(`Invalid dream_id: ${dreamId}`);
+      throw new HttpError(400, `Invalid dream_id: ${dreamId}`);
     }
     const snapDir = `${SNAPSHOTS_DIR}/${dreamId}`;
 
@@ -845,8 +898,10 @@ console.log("OK");
 const fs = require("fs");
 const path = require("path");
 const snapDir = ${JSON.stringify(snapDir)};
+const dreamId = ${JSON.stringify(dreamId)};
 if (!fs.existsSync(snapDir)) {
-  throw new Error("Snapshot not found for " + ${JSON.stringify(dreamId)});
+  console.log(JSON.stringify({ notFound: true }));
+  process.exit(0);
 }
 const restored = [];
 function restoreItem(rel, dst) {
@@ -866,13 +921,40 @@ restoreItem("notes", "/home/agent/memory/notes");
 restoreItem("wiki", "/home/agent/memory/wiki");
 restoreItem("reported.md", "/home/agent/memory/reported.md");
 
+// Minor #13: Reset processed_by_dream_id on episodes tagged with this rolled-back dreamId
+// so subsequent Dream runs cleanly re-consolidate those episodes!
+let resetEpisodesCount = 0;
+const epDir = ${JSON.stringify(EPISODES_DIR)};
+if (fs.existsSync(epDir)) {
+  for (const f of fs.readdirSync(epDir)) {
+    if (!f.endsWith(".jsonl")) continue;
+    const fp = path.join(epDir, f);
+    const lines = fs.readFileSync(fp, "utf8").split("\\n").filter(Boolean);
+    let changed = false;
+    const next = lines.map((l) => {
+      try {
+        const obj = JSON.parse(l);
+        if (obj.processed_by_dream_id === dreamId) {
+          delete obj.processed_by_dream_id;
+          resetEpisodesCount += 1;
+          changed = true;
+        }
+        return JSON.stringify(obj);
+      } catch { return l; }
+    });
+    if (changed) {
+      fs.writeFileSync(fp, next.join("\\n") + "\\n");
+    }
+  }
+}
+
 // Mark diary entry as rolled back
 if (fs.existsSync(${JSON.stringify(DREAM_DIARY_PATH)})) {
   const lines = fs.readFileSync(${JSON.stringify(DREAM_DIARY_PATH)}, "utf8").split("\\n").filter(Boolean);
   const next = lines.map((l) => {
     try {
       const obj = JSON.parse(l);
-      if (obj.dream_id === ${JSON.stringify(dreamId)}) {
+      if (obj.dream_id === dreamId) {
         obj.rolled_back = true;
         obj.rolled_back_at = new Date().toISOString();
       }
@@ -881,12 +963,24 @@ if (fs.existsSync(${JSON.stringify(DREAM_DIARY_PATH)})) {
   });
   fs.writeFileSync(${JSON.stringify(DREAM_DIARY_PATH)}, next.join("\\n") + "\\n");
 }
-console.log(JSON.stringify({ restored }));
+console.log(JSON.stringify({ restored, resetEpisodesCount }));
 `;
     const res = await this.sandboxd.exec(userId, { cmd: "node", args: ["-e", restoreScript] });
-    const parsed = JSON.parse(res.stdout.trim()) as { restored: string[] };
+    const parsed = JSON.parse(res.stdout.trim()) as {
+      notFound?: boolean;
+      restored?: string[];
+      resetEpisodesCount?: number;
+    };
+    if (parsed.notFound) {
+      throw new HttpError(404, `Snapshot not found for ${dreamId}`);
+    }
     await this.memory.reindex(userId);
     this.onEvent?.({ kind: "dream_rolled_back", user_id: userId });
-    return { ok: true, dream_id: dreamId, restored_files: parsed.restored };
+    return {
+      ok: true,
+      dream_id: dreamId,
+      restored_files: parsed.restored ?? [],
+      reset_episodes_count: parsed.resetEpisodesCount ?? 0,
+    };
   }
 }

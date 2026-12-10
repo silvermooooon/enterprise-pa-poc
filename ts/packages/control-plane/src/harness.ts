@@ -4,9 +4,11 @@ import { CDPClient, discoverPageTarget } from "./cdp-client.ts";
 import type { BrowserCellEndpoint, CDPProxyClient, SandboxdClient } from "./index.ts";
 import { AGENT_TOOLS, type ChatMessage, type LLMProvider, type LLMUsage } from "./llm.ts";
 import {
+  HttpError,
   buildMaskedPromptHistory,
   compactConversationHistory,
   estimateHistoryTokens,
+  validateSandboxFilePath,
   type CompactionResult,
   type MemoryManager,
   type WorkingContextStats,
@@ -517,12 +519,9 @@ export class AgentHarness {
   }
 
   async deleteFile(userId: string, filePath: string): Promise<{ ok: boolean; path: string }> {
-    const clean = path.posix.normalize(filePath.trim());
-    if (
-      (!clean.startsWith("/home/agent/workspace/") && !clean.startsWith("/home/agent/spaces/")) ||
-      clean.includes("..")
-    ) {
-      throw new Error("Only files under /home/agent/workspace/ or /home/agent/spaces/ can be deleted");
+    const clean = validateSandboxFilePath(filePath, ["/home/agent/workspace", "/home/agent/spaces"]);
+    if (clean === "/home/agent/workspace" || clean === "/home/agent/spaces") {
+      throw new HttpError(400, "Cannot delete root workspace/spaces directory");
     }
     await this.ensureWorkspaceBootstrapped(userId);
     const quoted = `'${clean.replace(/'/g, "'\\''")}'`;
@@ -714,10 +713,24 @@ export class AgentHarness {
   ): {
     result: CompactionResult;
     working_context: WorkingContextStats;
-    turn: StructuredTurn;
+    turn: StructuredTurn | null;
   } {
     const thread = this.getOrCreateThread(userId, threadId);
     const result = compactConversationHistory(thread.history, mode);
+    if (!result.compacted) {
+      const stats = this.memory
+        ? this.memory.getWorkingContextStats(userId, threadId, thread.history)
+        : {
+            thread_id: threadId,
+            working_tokens: result.tokens_after,
+            budget_tokens: 32_000,
+            compact_threshold_tokens: 16_000,
+            compaction_count: 0,
+            masked_tool_outputs: 0,
+          };
+      return { result, working_context: stats, turn: null };
+    }
+
     thread.history = result.compacted_history;
     const stats = this.memory
       ? this.memory.recordCompaction(userId, threadId, result)
@@ -1565,7 +1578,7 @@ export class AgentHarness {
         }
         case "tracker_update": {
           if (!this.tracking) return JSON.stringify({ error: "tracking manager not configured" });
-          const updated = await this.tracking.update(String(args.id ?? ""), {
+          const updated = await this.tracking.update(userId, String(args.id ?? ""), {
             status: args.status as "active" | "needs_attention" | "paused" | "completed" | undefined,
             momentum: args.momentum ? String(args.momentum) : undefined,
             criteria: args.criteria ? String(args.criteria) : undefined,

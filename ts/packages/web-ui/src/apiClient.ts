@@ -292,6 +292,7 @@ export interface MemoryOverviewResponse {
   memory_md: {
     path: string;
     size: number;
+    bytes: number;
     lines: number;
     max_lines: number;
     max_bytes: number;
@@ -498,6 +499,8 @@ export const apiClient = {
     mode: "compact" | "reset_handoff" = "compact",
   ): Promise<{
     ok: boolean;
+    compacted: boolean;
+    reason?: string;
     thread_id: string;
     mode: string;
     tokens_before: number;
@@ -505,7 +508,7 @@ export const apiClient = {
     messages_compacted: number;
     summary: string;
     working_context: WorkingContextStats;
-    turn: StructuredTurn;
+    turn: StructuredTurn | null;
   }> {
     return reqJson(
       `/api/v1/users/${encodeURIComponent(userId)}/threads/${encodeURIComponent(threadId)}/compact`,

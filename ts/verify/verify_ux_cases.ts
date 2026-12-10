@@ -1132,24 +1132,33 @@ async function main() {
       "tracker-check-observed-real-vm-value",
     );
 
-    // Open Side Chats drawer -> create an Incognito Side Chat -> verify `无痕模式 · 不写入记忆` badge
+    // Open Side Chats drawer -> create an Incognito Side Chat -> verify compact header pill & notice strip
     await chrome.click('[data-testid="hatch-chat-switcher"]');
     await chrome.waitFor(`!!document.querySelector('[data-testid="new-incognito-chat"]')`, 5000, "incognito-btn-visible");
     await chrome.click('[data-testid="new-incognito-chat"]');
     await chrome.waitFor(
-      `document.querySelector('[data-testid="incognito-header-badge"]')?.textContent?.includes('无痕模式')`,
+      `document.querySelector('[data-testid="incognito-header-badge"]')?.textContent?.includes('无痕') && document.querySelector('[data-testid="incognito-notice-strip"]')?.textContent?.includes('不写入记忆')`,
       5000,
-      "incognito-badge-visible",
+      "incognito-badge-and-strip-visible",
     );
 
-    // Send a message in the Incognito chat and run `/compact` to render inline compaction divider banner!
-    await chrome.fill('[data-testid="composer-input"]', "INCOGNITO_CANARY_UX_CASE10 无痕测试消息");
-    await chrome.click('[data-testid="composer-send-button"]');
-    await chrome.waitFor(
-      `document.body.innerText.includes('不写入任何长期记忆')`,
-      12_000,
-      "incognito-reply-rendered",
-    );
+    // Send 3 turns (2 verbose diagnostic steps + 1 incognito canary) so `/compact` demonstrates REAL token reduction!
+    const case10Messages = [
+      "VERBOSE_TOOL_STEP_1 PROJECT_CODE_UX10_ALPHA",
+      "VERBOSE_TOOL_STEP_2 check status",
+      "INCOGNITO_CANARY_UX_CASE10 无痕测试消息",
+    ];
+    for (let idx = 0; idx < case10Messages.length; idx++) {
+      await chrome.waitFor(`!!document.querySelector('[data-testid="composer-send-button"]')`, 8000, "send-btn-ready");
+      await chrome.fill('[data-testid="composer-input"]', case10Messages[idx]);
+      await chrome.click('[data-testid="composer-send-button"]');
+      await chrome.waitFor(
+        `document.querySelectorAll('[data-testid^="chat-turn-"]').length >= ${idx + 1} && !!document.querySelector('[data-testid="composer-send-button"]')`,
+        15_000,
+        `incognito-turn-${idx + 1}-settled`,
+      );
+      await sleep(120);
+    }
 
     await chrome.click('[data-testid="chat-compact-context-btn"]');
     await chrome.waitFor(
@@ -1157,9 +1166,25 @@ async function main() {
       8000,
       "compaction-divider-rendered",
     );
+    const compactBannerText = await chrome.eval<string>(
+      `document.querySelector('[data-testid="compaction-divider-banner"]')?.textContent ?? ''`,
+    );
+    const headerHeights = await chrome.eval<{ badgeH: number; agentH: number }>(`(() => {
+      const b = document.querySelector('[data-testid="incognito-header-badge"]')?.getBoundingClientRect();
+      const a = document.querySelector('[data-testid="hatch-header-agent-pill"]')?.getBoundingClientRect();
+      return { badgeH: Math.round(b?.height ?? 0), agentH: Math.round(a?.height ?? 0) };
+    })()`);
+    const tokMatch = /(\d+)\s*→\s*(\d+)\s*tok/.exec(compactBannerText);
+    const tokBefore = tokMatch ? Number(tokMatch[1]) : 0;
+    const tokAfter = tokMatch ? Number(tokMatch[2]) : 999999;
+
     await sleep(300);
     await chrome.screenshot("shot_10_tracking_goals_and_incognito.png");
-    runner.assert("case10_tracking_detail_incognito_and_compact_verified", true, {});
+    runner.assert(
+      "case10_tracking_detail_incognito_header_no_wrap_and_real_compact_reduction",
+      headerHeights.badgeH <= 32 && headerHeights.agentH <= 42 && tokBefore > 0 && tokAfter < tokBefore,
+      { headerHeights, tokBefore, tokAfter, compactBannerText },
+    );
 
     // Write UX Verification Report Markdown
     const reportMd = [

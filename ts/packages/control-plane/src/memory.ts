@@ -3,6 +3,16 @@ import path from "node:path";
 import type { SandboxdClient } from "./index.ts";
 import type { ChatMessage } from "./llm.ts";
 
+export class HttpError extends Error {
+  constructor(
+    public readonly statusCode: number,
+    message: string,
+  ) {
+    super(message);
+    this.name = "HttpError";
+  }
+}
+
 export type TrustTier = "user_explicit" | "verified_system" | "external_untrusted";
 
 export const MEMORY_ROOT = "/home/agent";
@@ -45,6 +55,8 @@ export interface MemoryIndexDoc {
   layer: "soul" | "memory" | "notes" | "wiki" | "tracking" | "episodes" | "side_chat";
   title: string;
   snippet: string;
+  size: number;
+  lines: number;
   length: number;
   tf: Record<string, number>;
   salience: number;
@@ -103,6 +115,7 @@ export interface MemoryOverview {
   memory_md: {
     path: string;
     size: number;
+    bytes: number;
     lines: number;
     max_lines: number;
     max_bytes: number;
@@ -143,6 +156,8 @@ export interface WorkingContextStats {
 
 export interface CompactionResult {
   mode: "compact" | "reset_handoff";
+  compacted: boolean;
+  reason?: string;
   tokens_before: number;
   tokens_after: number;
   messages_compacted: number;
@@ -220,47 +235,114 @@ export function sanitizeMemoryContent(input: string, trustTier: TrustTier = "ver
 
 /**
  * Muse-parity path traversal validation.
- * Rejects any path with `..`, null bytes, backslashes, or escaping `/home/agent/SOUL.md`,
- * `/home/agent/MEMORY.md`, or `/home/agent/memory/...`.
+ * Rejects any path with `..`, percent-encoded `%2e`/`%2f`/`%5c`/`%00`, null bytes,
+ * backslashes, or escaping `/home/agent/SOUL.md`, `/home/agent/MEMORY.md`, or `/home/agent/memory/...`.
+ * Always throws HttpError(400, ...).
  */
 export function validateMemoryPath(rawPath: string, opts?: { allowSoul?: boolean; allowMemoryMd?: boolean }): string {
   const allowSoul = opts?.allowSoul ?? true;
   const allowMemoryMd = opts?.allowMemoryMd ?? true;
-  const trimmed = rawPath.trim();
+  const trimmed = String(rawPath ?? "").trim();
   if (!trimmed || trimmed.includes("\0") || trimmed.includes("\\")) {
-    throw new Error(`Unsafe memory path rejected: ${rawPath}`);
+    throw new HttpError(400, `Unsafe memory path rejected: ${rawPath}`);
   }
-  const rawSegments = trimmed.split("/");
+  if (/%(?:2e|2f|5c|00)/i.test(trimmed)) {
+    throw new HttpError(400, `Encoded path traversal rejected: ${rawPath}`);
+  }
+
+  // Decode up to 2 passes to catch single/double percent-encoded traversal payloads
+  let decoded = trimmed;
+  for (let pass = 0; pass < 2; pass++) {
+    try {
+      const next = decodeURIComponent(decoded);
+      if (next === decoded) break;
+      decoded = next;
+    } catch {
+      throw new HttpError(400, `Malformed percent-encoding in memory path: ${rawPath}`);
+    }
+    if (decoded.includes("\0") || decoded.includes("\\") || /%(?:2e|2f|5c|00)/i.test(decoded)) {
+      throw new HttpError(400, `Encoded path traversal rejected: ${rawPath}`);
+    }
+  }
+
+  const rawSegments = decoded.split("/");
   if (rawSegments.includes("..")) {
-    throw new Error(`Path traversal rejected: ${rawPath}`);
+    throw new HttpError(400, `Path traversal rejected: ${rawPath}`);
   }
 
   let resolved: string;
-  if (trimmed.startsWith("/")) {
-    resolved = path.posix.normalize(trimmed);
-  } else if (trimmed === "SOUL.md" || trimmed === "MEMORY.md") {
-    resolved = `/home/agent/${trimmed}`;
-  } else if (trimmed.startsWith("memory/")) {
-    resolved = path.posix.normalize(`/home/agent/${trimmed}`);
+  if (decoded.startsWith("/")) {
+    resolved = path.posix.normalize(decoded);
+  } else if (decoded === "SOUL.md" || decoded === "MEMORY.md") {
+    resolved = `/home/agent/${decoded}`;
+  } else if (decoded.startsWith("memory/")) {
+    resolved = path.posix.normalize(`/home/agent/${decoded}`);
   } else {
-    resolved = path.posix.normalize(`/home/agent/memory/${trimmed}`);
+    resolved = path.posix.normalize(`/home/agent/memory/${decoded}`);
   }
 
   if (resolved.includes("..")) {
-    throw new Error(`Path traversal rejected after normalize: ${rawPath}`);
+    throw new HttpError(400, `Path traversal rejected after normalize: ${rawPath}`);
   }
   if (resolved === SOUL_PATH) {
-    if (!allowSoul) throw new Error("SOUL.md is protected from this operation");
+    if (!allowSoul) throw new HttpError(400, "SOUL.md is protected from this operation");
     return resolved;
   }
   if (resolved === MEMORY_MD_PATH) {
-    if (!allowMemoryMd) throw new Error("MEMORY.md is not allowed for this operation");
+    if (!allowMemoryMd) throw new HttpError(400, "MEMORY.md is not allowed for this operation");
     return resolved;
   }
   if (resolved === MEMORY_DIR || resolved.startsWith(`${MEMORY_DIR}/`)) {
     return resolved;
   }
-  throw new Error(`Memory path outside /home/agent/memory sandbox rejected: ${rawPath}`);
+  throw new HttpError(400, `Memory path outside /home/agent/memory sandbox rejected: ${rawPath}`);
+}
+
+/**
+ * Validates workspace/sandbox file paths for file REST endpoints (HTTP 400 on any traversal or encoded escape).
+ */
+export function validateSandboxFilePath(
+  rawPath: string,
+  allowedPrefixes: string[] = [
+    "/home/agent/workspace",
+    "/home/agent/spaces",
+    "/home/agent/memory",
+    "/home/agent/SOUL.md",
+    "/home/agent/MEMORY.md",
+  ],
+): string {
+  const trimmed = String(rawPath ?? "").trim();
+  if (!trimmed || trimmed.includes("\0") || trimmed.includes("\\")) {
+    throw new HttpError(400, `Unsafe file path rejected: ${rawPath}`);
+  }
+  if (/%(?:2e|2f|5c|00)/i.test(trimmed)) {
+    throw new HttpError(400, `Encoded path traversal rejected: ${rawPath}`);
+  }
+  let decoded = trimmed;
+  for (let pass = 0; pass < 2; pass++) {
+    try {
+      const next = decodeURIComponent(decoded);
+      if (next === decoded) break;
+      decoded = next;
+    } catch {
+      throw new HttpError(400, `Malformed percent-encoding in file path: ${rawPath}`);
+    }
+    if (decoded.includes("\0") || decoded.includes("\\") || /%(?:2e|2f|5c|00)/i.test(decoded)) {
+      throw new HttpError(400, `Encoded path traversal rejected: ${rawPath}`);
+    }
+  }
+  if (decoded.split("/").includes("..") || !decoded.startsWith("/")) {
+    throw new HttpError(400, `Path traversal rejected: ${rawPath}`);
+  }
+  const resolved = path.posix.normalize(decoded);
+  if (resolved.includes("..")) {
+    throw new HttpError(400, `Path traversal rejected after normalize: ${rawPath}`);
+  }
+  const ok = allowedPrefixes.some((p) => resolved === p || resolved.startsWith(`${p}/`));
+  if (!ok) {
+    throw new HttpError(400, `File path outside allowed sandbox roots rejected: ${rawPath}`);
+  }
+  return resolved;
 }
 
 export function slugifyTopic(raw: string): string {
@@ -395,6 +477,20 @@ export function compactConversationHistory(
   const older = nonSystem.slice(0, splitIdx);
   const tail = nonSystem.slice(splitIdx);
 
+  // Major #7 fix: Never inflate tokens on already-short threads (older.length === 0 in compact mode)
+  if (mode === "compact" && older.length === 0) {
+    return {
+      mode,
+      compacted: false,
+      reason: "already_compact",
+      tokens_before: tokensBefore,
+      tokens_after: tokensBefore,
+      messages_compacted: 0,
+      summary: "",
+      compacted_history: history,
+    };
+  }
+
   const goals: string[] = [];
   const verifiedFacts: string[] = [];
   const modifiedFiles = new Set<string>();
@@ -459,17 +555,46 @@ export function compactConversationHistory(
       : ["- Continue assisting user using the verified facts above."]),
     "</compaction_summary>",
   ];
-  const summary = summaryLines.join("\n");
-
-  const compactedHistory: ChatMessage[] = [
+  let summary = summaryLines.join("\n");
+  let compactedHistory: ChatMessage[] = [
     baseSystem,
     { role: "system", content: summary },
     ...tail,
   ];
-  const tokensAfter = estimateHistoryTokens(compactedHistory);
+  let tokensAfter = estimateHistoryTokens(compactedHistory);
+
+  // Guarantee compact mode never inflates tokens above tokensBefore
+  if (mode === "compact" && tokensAfter > tokensBefore) {
+    const concise = [
+      "<compaction_summary>",
+      `compacted: ${older.length} msgs`,
+      ...(goalList.length > 0 ? [`goal: ${goalList[0].slice(0, 120)}`] : []),
+      ...(dedupFacts.length > 0 ? [`facts: ${dedupFacts[0].slice(0, 140)}`] : []),
+      "</compaction_summary>",
+    ].join("\n");
+    const candidateHistory: ChatMessage[] = [baseSystem, { role: "system", content: concise }, ...tail];
+    const candidateTokens = estimateHistoryTokens(candidateHistory);
+    if (candidateTokens <= tokensBefore) {
+      summary = concise;
+      compactedHistory = candidateHistory;
+      tokensAfter = candidateTokens;
+    } else {
+      return {
+        mode,
+        compacted: false,
+        reason: "already_compact",
+        tokens_before: tokensBefore,
+        tokens_after: tokensBefore,
+        messages_compacted: 0,
+        summary: "",
+        compacted_history: history,
+      };
+    }
+  }
 
   return {
     mode,
+    compacted: true,
     tokens_before: tokensBefore,
     tokens_after: tokensAfter,
     messages_compacted: older.length,
@@ -732,23 +857,41 @@ console.log("OK");
     };
   }
 
-  async forgetMemory(userId: string, factOrPath: string): Promise<{ ok: boolean; removed_paths: string[]; updated_paths: string[] }> {
+  async forgetMemoryPath(
+    userId: string,
+    rawPath: string,
+  ): Promise<{ ok: boolean; removed_paths: string[]; updated_paths: string[] }> {
+    const safePath = validateMemoryPath(rawPath, { allowSoul: false, allowMemoryMd: false });
+    await this.ensureMemoryLayout(userId);
+    const quoted = `'${safePath.replace(/'/g, "'\\''")}'`;
+    await this.sandboxd.exec(userId, { shell: true, cmd: `rm -f ${quoted}` });
+    await this.reindex(userId);
+    return { ok: true, removed_paths: [safePath], updated_paths: [] };
+  }
+
+  async forgetMemory(
+    userId: string,
+    factOrPath: string,
+  ): Promise<{ ok: boolean; removed_paths: string[]; updated_paths: string[] }> {
+    const trimmed = factOrPath.trim();
+    // Any path-like input or traversal syntax MUST go through strict validateMemoryPath (HTTP 400 on escape)
+    if (
+      trimmed.includes("..") ||
+      /%(?:2e|2f|5c|00)/i.test(trimmed) ||
+      trimmed.includes("\\") ||
+      trimmed.startsWith("/") ||
+      trimmed.endsWith(".md") ||
+      trimmed.startsWith("notes/") ||
+      trimmed.startsWith("wiki/") ||
+      trimmed.startsWith("memory/")
+    ) {
+      return this.forgetMemoryPath(userId, trimmed);
+    }
+
     await this.ensureMemoryLayout(userId);
     const removedPaths: string[] = [];
     const updatedPaths: string[] = [];
-
-    // Case 1: Looks like a direct path inside memory/
-    if (factOrPath.endsWith(".md") || factOrPath.startsWith("/home/agent/memory/") || factOrPath.startsWith("notes/") || factOrPath.startsWith("wiki/")) {
-      const safePath = validateMemoryPath(factOrPath, { allowSoul: false, allowMemoryMd: false });
-      const quoted = `'${safePath.replace(/'/g, "'\\''")}'`;
-      await this.sandboxd.exec(userId, { shell: true, cmd: `rm -f ${quoted}` });
-      removedPaths.push(safePath);
-      await this.reindex(userId);
-      return { ok: true, removed_paths: removedPaths, updated_paths: updatedPaths };
-    }
-
-    // Case 2: Remove matching lines from MEMORY.md and notes
-    const needle = factOrPath.trim().toLowerCase();
+    const needle = trimmed.toLowerCase();
     if (!needle) return { ok: false, removed_paths: [], updated_paths: [] };
 
     const script = `
@@ -1086,6 +1229,8 @@ console.log(JSON.stringify({ files }));
           layer: "episodes",
           title: base,
           snippet: joined.slice(0, 260),
+          size: f.size,
+          lines: f.content ? f.content.split("\n").length : 0,
           length: tokens.length,
           tf,
           salience: maxSalience,
@@ -1111,6 +1256,8 @@ console.log(JSON.stringify({ files }));
         layer: f.layer,
         title,
         snippet: f.content.replace(/\s+/g, " ").trim().slice(0, 280),
+        size: f.size,
+        lines: f.content ? f.content.split("\n").length : 0,
         length: tokens.length,
         tf,
         salience,
@@ -1273,8 +1420,8 @@ console.log(JSON.stringify({
       path: d.path,
       name: path.posix.basename(d.path),
       layer: d.layer,
-      size: Buffer.byteLength(d.snippet, "utf8"),
-      lines: Math.max(1, Math.round(d.length / 8)),
+      size: typeof d.size === "number" ? d.size : Buffer.byteLength(d.snippet, "utf8"),
+      lines: typeof d.lines === "number" ? d.lines : Math.max(1, Math.round(d.length / 8)),
       modified_at: d.updated_at,
     }));
 
@@ -1284,6 +1431,7 @@ console.log(JSON.stringify({
       memory_md: {
         path: MEMORY_MD_PATH,
         ...parsed.memory_md,
+        bytes: parsed.memory_md.size,
         max_lines: MEMORY_MAX_LINES,
         max_bytes: MEMORY_MAX_BYTES,
       },

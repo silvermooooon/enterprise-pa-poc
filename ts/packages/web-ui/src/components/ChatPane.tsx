@@ -391,8 +391,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
 
       {/* Floating Translucent Pill Top Header */}
       <header className="chat-floating-header">
-        {/* Left: Chat Switcher Pill + Optional Incognito Pill */}
-        <div style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+        {/* Left: Chat Switcher Pill + Compact Non-Wrapping Incognito Pill */}
+        <div style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0, flexShrink: 0 }}>
           <button
             type="button"
             className="floating-pill-btn"
@@ -400,14 +400,18 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
             onClick={onToggleSideChats}
           >
             {activeThread?.incognito && <IconIncognito size={14} />}
-            <span>{activeThread?.title || "主对话"}</span>
+            <span className="floating-pill-title">{activeThread?.title || "主对话"}</span>
             {hasUnreadThreads && <span className="nav-row-dot" />}
             <IconChevronDown size={14} />
           </button>
           {activeThread?.incognito && (
-            <span className="incognito-header-pill" data-testid="incognito-header-badge">
-              <IconIncognito size={13} />
-              无痕模式 · 不写入记忆
+            <span
+              className="incognito-header-pill"
+              data-testid="incognito-header-badge"
+              title="无痕模式 · 不写入记忆"
+            >
+              <IconIncognito size={12} />
+              <span>无痕</span>
             </span>
           )}
         </div>
@@ -549,6 +553,12 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         data-testid="hatch-chat-feed"
       >
         <div className="chat-column">
+          {activeThread?.incognito && (
+            <div className="incognito-notice-strip" data-testid="incognito-notice-strip">
+              <IconIncognito size={13} />
+              <span>无痕模式 · 不写入记忆、片段日志或做梦整理</span>
+            </div>
+          )}
           {visibleTurns.length === 0 && !streamingTurn ? (
             <div className="chat-welcome-hero">
               <AgentOrbAvatar size={64} status={orbStatus} />

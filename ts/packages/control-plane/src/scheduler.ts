@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { EventInbox } from "./inbox.ts";
 import type { SandboxdClient } from "./index.ts";
+import { HttpError } from "./memory.ts";
 
 export type TimerKind = "schedule" | "follow_up";
 
@@ -140,9 +141,13 @@ export class ExternalScheduler {
       enabled?: boolean;
       paused?: boolean;
     },
+    ownerUserId?: string,
   ): ScheduleRecord | undefined {
     const rec = this.schedules.get(id);
     if (!rec) return undefined;
+    if (ownerUserId && rec.user_id !== ownerUserId) {
+      throw new HttpError(403, `Cross-tenant schedule update forbidden for ${id}`);
+    }
     if (typeof patch.name === "string" && patch.name.trim()) rec.name = patch.name.trim();
     if (typeof patch.prompt === "string" && patch.prompt.trim()) rec.prompt = patch.prompt.trim();
     if (typeof patch.delay_ms === "number" && patch.delay_ms >= 0) rec.delay_ms = patch.delay_ms;
@@ -175,15 +180,23 @@ export class ExternalScheduler {
     }
   }
 
-  delete(id: string): boolean {
+  delete(id: string, ownerUserId?: string): boolean {
+    const rec = this.schedules.get(id);
+    if (!rec) return false;
+    if (ownerUserId && rec.user_id !== ownerUserId) {
+      throw new HttpError(403, `Cross-tenant schedule delete forbidden for ${id}`);
+    }
     const ok = this.schedules.delete(id);
     this.persist();
     return ok;
   }
 
-  async triggerNow(id: string): Promise<ScheduleRunLog> {
+  async triggerNow(id: string, ownerUserId?: string): Promise<ScheduleRunLog> {
     const rec = this.schedules.get(id);
-    if (!rec) throw new Error(`Schedule ${id} not found`);
+    if (!rec) throw new HttpError(404, `Schedule ${id} not found`);
+    if (ownerUserId && rec.user_id !== ownerUserId) {
+      throw new HttpError(403, `Cross-tenant schedule trigger forbidden for ${id}`);
+    }
     if (this.inbox) {
       const queued = await this.inbox.enqueueAndWait(
         {

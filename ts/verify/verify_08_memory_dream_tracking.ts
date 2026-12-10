@@ -117,6 +117,36 @@ async function main() {
       { reply: recallRes.data.reply },
     );
 
+    // Short-thread /compact MUST NOT inflate tokens (Major #7)
+    const shortThread = await jsonReq<{ id: string }>(`${cp.baseUrl}/api/v1/users/${userId}/threads`, {
+      method: "POST",
+      body: JSON.stringify({ title: "Short Thread No-Inflate" }),
+    });
+    await jsonReq(`${cp.baseUrl}/api/v1/users/${userId}/threads/${shortThread.data.id}/chat`, {
+      method: "POST",
+      body: JSON.stringify({ prompt: "INCOGNITO_CANARY short greeting" }),
+    });
+    const shortCompact = await jsonReq<{
+      ok: boolean;
+      compacted: boolean;
+      reason?: string;
+      tokens_before: number;
+      tokens_after: number;
+      messages_compacted: number;
+    }>(`${cp.baseUrl}/api/v1/users/${userId}/threads/${shortThread.data.id}/compact`, {
+      method: "POST",
+      body: JSON.stringify({ mode: "compact" }),
+    });
+    runner.assert(
+      "working_memory_short_thread_compact_never_inflates_tokens",
+      shortCompact.status === 200 &&
+        shortCompact.data.compacted === false &&
+        shortCompact.data.reason === "already_compact" &&
+        shortCompact.data.tokens_after <= shortCompact.data.tokens_before &&
+        shortCompact.data.messages_compacted === 0,
+      shortCompact.data,
+    );
+
     // =========================================================================
     // 2. Incognito Mode Non-Leakage (Zero writes to episodes/MEMORY/notes/wiki)
     // =========================================================================
@@ -197,18 +227,46 @@ async function main() {
       untrustedSoulAttempt,
     );
 
-    // Verify path-traversal rejection
-    const traversalAttempt = await jsonReq<{ error?: string }>(
-      `${cp.baseUrl}/api/v1/memory/note?user_id=${userId}`,
-      {
+    // Verify ALL 7 path-traversal + encoded %2e%2e attacks strictly return HTTP 400 (Blocker #3)
+    const traversalChecks = await Promise.all([
+      jsonReq(`${cp.baseUrl}/api/v1/users/${userId}/memory/note`, {
+        method: "POST",
+        body: JSON.stringify({ path: "../SOUL.md", content: "bad" }),
+      }),
+      jsonReq(`${cp.baseUrl}/api/v1/users/${userId}/memory/note`, {
         method: "POST",
         body: JSON.stringify({ path: "../../etc/passwd", content: "bad" }),
-      },
-    );
+      }),
+      jsonReq(`${cp.baseUrl}/api/v1/users/${userId}/memory/note`, {
+        method: "POST",
+        body: JSON.stringify({ path: "%2e%2e/workspace/keep.txt", content: "bad" }),
+      }),
+      jsonReq(`${cp.baseUrl}/api/v1/users/${userId}/memory/note?path=../SOUL.md`, { method: "DELETE" }),
+      jsonReq(`${cp.baseUrl}/api/v1/users/${userId}/memory/note?path=../../etc/passwd`, { method: "DELETE" }),
+      jsonReq(`${cp.baseUrl}/api/v1/users/${userId}/memory/note?path=%2e%2e/workspace/keep.txt`, { method: "DELETE" }),
+      jsonReq(`${cp.baseUrl}/api/v1/users/${userId}/files?path=/home/agent/workspace/../../etc/passwd`, {
+        method: "DELETE",
+      }),
+    ]);
     runner.assert(
-      "memory_path_traversal_rejected",
-      traversalAttempt.status >= 400,
-      traversalAttempt,
+      "memory_and_file_path_traversal_all_return_http_400",
+      traversalChecks.every((r) => r.status === 400),
+      { statuses: traversalChecks.map((r) => r.status) },
+    );
+
+    // Verify Cross-Tenant IDOR Defense via body.user_id override -> HTTP 403 (Blocker #1)
+    const idorNoteAttempt = await jsonReq(`${cp.baseUrl}/api/v1/users/attacker_user/memory/note`, {
+      method: "POST",
+      body: JSON.stringify({ user_id: userId, title: "idor", content: "IDOR_INJECTED" }),
+    });
+    const idorResetAttempt = await jsonReq(`${cp.baseUrl}/api/v1/users/attacker_user/memory/reset`, {
+      method: "POST",
+      body: JSON.stringify({ user_id: userId }),
+    });
+    runner.assert(
+      "cross_tenant_body_user_id_override_blocked_403",
+      idorNoteAttempt.status === 403 && idorResetAttempt.status === 403,
+      { noteStatus: idorNoteAttempt.status, resetStatus: idorResetAttempt.status },
     );
 
     // =========================================================================
@@ -316,11 +374,20 @@ async function main() {
       },
     );
 
-    // Verify Wiki build, broken [[missing-doc]] repair, and <= 200 lines / <= 25 KB hierarchy demotion!
+    // Verify Wiki build, broken [[missing-doc]] repair, 200-line cap, bytes alias & true file sizes!
     const postDreamOverview = await jsonReq<{
       counts: { broken_links: number; wiki_pages: number };
-      memory_md: { lines: number; size: number };
+      memory_md: { lines: number; size: number; bytes: number };
+      files: Array<{ path: string; size: number; lines: number }>;
     }>(`${cp.baseUrl}/api/v1/memory/overview?user_id=${userId}`);
+
+    const memFileEntry = postDreamOverview.data.files.find((f) => f.path === "/home/agent/MEMORY.md");
+    runner.assert(
+      "memory_overview_bytes_alias_and_true_file_sizes",
+      postDreamOverview.data.memory_md.bytes === postDreamOverview.data.memory_md.size &&
+        Boolean(memFileEntry && memFileEntry.size > 280 && memFileEntry.lines > 20),
+      { memory_md: postDreamOverview.data.memory_md, memFileEntry },
+    );
 
     runner.assert(
       "dreaming_repaired_broken_wikilink_and_enforced_200_line_cap",
@@ -369,16 +436,31 @@ async function main() {
       },
     );
 
-    // Test 1-Click Surgical Dream Rollback!
-    const rollbackRes = await jsonReq<{ ok: boolean; restored_files: string[] }>(
+    // Test 1-Click Surgical Dream Rollback + Episode Re-Consolidation Reset (Minor #13)!
+    const rollbackRes = await jsonReq<{ ok: boolean; restored_files: string[]; reset_episodes_count: number }>(
       `${cp.baseUrl}/api/v1/memory/dreams/${encodeURIComponent(dream.dream_id)}/rollback?user_id=${userId}`,
       { method: "POST", body: JSON.stringify({}) },
     );
     const rolledBackDeploy = await sbx.readFile(userId, "/home/agent/memory/notes/deploy.md");
+    // Re-run Dreaming -> must re-consolidate the rolled-back episodes cleanly!
+    const redreamRes = await jsonReq<{ episodes_reviewed: number; mistakes_corrected: unknown[] }>(
+      `${cp.baseUrl}/api/v1/memory/dream?user_id=${userId}`,
+      { method: "POST", body: JSON.stringify({ trigger: "manual", force: true }) },
+    );
+    const reCorrectedDeploy = await sbx.readFile(userId, "/home/agent/memory/notes/deploy.md");
     runner.assert(
-      "dreaming_surgical_snapshot_rollback_works",
-      rollbackRes.status === 200 && rollbackRes.data.ok && rolledBackDeploy.includes("eu-west-1"),
-      { rollback: rollbackRes.data },
+      "dreaming_surgical_snapshot_rollback_resets_episodes_and_reconsolidates",
+      rollbackRes.status === 200 &&
+        rollbackRes.data.ok &&
+        rollbackRes.data.reset_episodes_count > 0 &&
+        rolledBackDeploy.includes("eu-west-1") &&
+        redreamRes.data.episodes_reviewed > 0 &&
+        reCorrectedDeploy.includes("us-east-1"),
+      {
+        rollback: rollbackRes.data,
+        redream_episodes_reviewed: redreamRes.data.episodes_reviewed,
+        redream_corrections: redreamRes.data.mistakes_corrected.length,
+      },
     );
 
     // =========================================================================
@@ -456,6 +538,81 @@ async function main() {
         check3.data.result.outbox.disposition === "dispatched" &&
         trackerMd.includes("latency_ms=188 status=DEGRADED"),
       { diff: check3.data.result.diff_summary, disposition: check3.data.result.outbox.disposition },
+    );
+
+    // Cross-Tenant IDOR on Tracking & Schedules -> HTTP 403 (Blocker #2)
+    const idorPatchTracker = await jsonReq(`${cp.baseUrl}/api/v1/users/attacker_user/tracking/${trackerId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ title: "HIJACKED_BY_ATTACKER" }),
+    });
+    const idorDelTracker = await jsonReq(`${cp.baseUrl}/api/v1/users/attacker_user/tracking/${trackerId}`, {
+      method: "DELETE",
+    });
+    const userSched = await jsonReq<{ id: string }>(`${cp.baseUrl}/api/v1/schedules`, {
+      method: "POST",
+      body: JSON.stringify({ user_id: userId, name: "owner-sched", prompt: "echo ok", delay_ms: 600_000 }),
+    });
+    const idorPatchSched = await jsonReq(`${cp.baseUrl}/api/v1/users/attacker_user/schedules/${userSched.data.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ name: "HIJACKED_SCHED" }),
+    });
+    runner.assert(
+      "cross_tenant_tracking_and_schedule_idor_blocked_403",
+      idorPatchTracker.status === 403 && idorDelTracker.status === 403 && idorPatchSched.status === 403,
+      {
+        patchTracker: idorPatchTracker.status,
+        delTracker: idorDelTracker.status,
+        patchSched: idorPatchSched.status,
+      },
+    );
+
+    // URL Tracker SSRF Defense -> HTTP 400 (Major #5)
+    const ssrfChecks = await Promise.all([
+      jsonReq(`${cp.baseUrl}/api/v1/users/${userId}/tracking`, {
+        method: "POST",
+        body: JSON.stringify({ kind: "tracking", title: "SSRF Loopback", check_type: "url", check_target: "http://127.0.0.1:18080/healthz" }),
+      }),
+      jsonReq(`${cp.baseUrl}/api/v1/users/${userId}/tracking`, {
+        method: "POST",
+        body: JSON.stringify({ kind: "tracking", title: "SSRF IMDS", check_type: "url", check_target: "http://169.254.169.254/latest/meta-data/" }),
+      }),
+      jsonReq(`${cp.baseUrl}/api/v1/users/${userId}/tracking`, {
+        method: "POST",
+        body: JSON.stringify({ kind: "tracking", title: "SSRF File", check_type: "url", check_target: "file:///etc/passwd" }),
+      }),
+    ]);
+    runner.assert(
+      "url_tracker_ssrf_blocked_http_400",
+      ssrfChecks.every((r) => r.status === 400),
+      { statuses: ssrfChecks.map((r) => r.status) },
+    );
+
+    // EventInbox Re-Entrant Non-Deadlock Test (Blocker #4):
+    // Trigger a scheduled job (acquires EventInbox lock for userId) whose turn calls tracker_check_now (re-enters EventInbox for same userId)!
+    const reentrantSched = await jsonReq<{ id: string }>(`${cp.baseUrl}/api/v1/schedules`, {
+      method: "POST",
+      body: JSON.stringify({
+        user_id: userId,
+        name: "reentrant-check-job",
+        prompt: `REENTRANT_TRACKER_CHECK ${trackerId}`,
+        delay_ms: 600_000,
+      }),
+    });
+    const reentrantRun = await Promise.race([
+      jsonReq<{ status: string; output?: string }>(
+        `${cp.baseUrl}/api/v1/users/${userId}/schedules/${reentrantSched.data.id}/run`,
+        { method: "POST", body: JSON.stringify({}) },
+      ),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error("EventInbox re-entrant deadlock detected (>6s)")), 6000),
+      ),
+    ]);
+    runner.assert(
+      "event_inbox_reentrant_tracker_check_completes_without_deadlock",
+      reentrantRun.status === 200 &&
+        reentrantRun.data.status === "SUCCEEDED" &&
+        Boolean(reentrantRun.data.output?.includes("REENTRANT_TRACKER_CHECK_OK")),
+      reentrantRun.data,
     );
 
     // =========================================================================

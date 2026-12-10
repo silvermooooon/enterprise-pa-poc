@@ -451,7 +451,11 @@ export const App: React.FC = () => {
   const handleCompactActiveThread = async () => {
     const res = await apiClient.compactThread(userId, activeThreadId, "compact");
     await Promise.all([refreshMessages(activeThreadId), refreshThreads(), refreshMemoryAndDreams()]);
-    showToast(`已压缩上下文：${res.tokens_before} → ${res.tokens_after} tokens`);
+    if (!res.compacted) {
+      showToast(`当前对话已精简（${res.tokens_before} tokens，无需压缩）`);
+    } else {
+      showToast(`已压缩上下文：${res.tokens_before} → ${res.tokens_after} tokens（压缩 ${res.messages_compacted} 条）`);
+    }
   };
 
   const handleTriggerDream = async () => {
