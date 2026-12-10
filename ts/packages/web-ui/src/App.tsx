@@ -570,6 +570,7 @@ export const App: React.FC = () => {
   };
 
   const handleSendMessage = async (prompt: string) => {
+    if (abortControllerRef.current) return;
     const attNames = attachments.map((a) => a.name);
     setDraft("");
     setAttachments([]);
@@ -626,9 +627,15 @@ export const App: React.FC = () => {
           } else if (evt.event === "done") {
             setTurns((prev) => [...prev, evt.data.turn]);
             setStreamingTurn(null);
+            if (abortControllerRef.current === ac) {
+              abortControllerRef.current = null;
+            }
           } else if (evt.event === "error") {
             showToast(`执行出错：${evt.data.error}`);
             setStreamingTurn(null);
+            if (abortControllerRef.current === ac) {
+              abortControllerRef.current = null;
+            }
           }
         },
         ac.signal,
@@ -639,8 +646,10 @@ export const App: React.FC = () => {
       }
       setStreamingTurn(null);
     } finally {
-      abortControllerRef.current = null;
-      await Promise.all([
+      if (abortControllerRef.current === ac) {
+        abortControllerRef.current = null;
+      }
+      void Promise.all([
         refreshThreads(),
         refreshOverview(),
         refreshFilesAndSpaces(),
@@ -658,6 +667,7 @@ export const App: React.FC = () => {
   };
 
   const handleExecuteSlashCommand = (cmd: string) => {
+    setDraft("");
     switch (cmd) {
       case "/compact":
         void handleCompactActiveThread();

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type {
   ApprovalRecord,
   BrowserState,
@@ -174,6 +174,12 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const isComposingRef = useRef(false);
+  const compositionJustEndedRef = useRef(false);
+  const compositionEndTimerRef = useRef<number | null>(null);
+  const discardCompositionRef = useRef(false);
+  const discardTimerRef = useRef<number | null>(null);
+  const submittingRef = useRef(false);
 
   const [inChatSearchOpen, setInChatSearchOpen] = useState(false);
   const [inChatQuery, setInChatQuery] = useState("");
@@ -188,10 +194,37 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const [openFileMenuPath, setOpenFileMenuPath] = useState<string | null>(null);
   const [createdProposalSpaces, setCreatedProposalSpaces] = useState<Record<string, boolean>>({});
 
-  // Auto-resize composer textarea
+  // Cleanup composition timers on unmount
   useEffect(() => {
+    return () => {
+      if (compositionEndTimerRef.current !== null) {
+        window.clearTimeout(compositionEndTimerRef.current);
+      }
+      if (discardTimerRef.current !== null) {
+        window.clearTimeout(discardTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Release submit lock immediately when streaming settles so the next message can be sent without delay
+  useEffect(() => {
+    if (!streamingTurn) {
+      submittingRef.current = false;
+    }
+  }, [streamingTurn]);
+
+  // Reset thread-scoped quoted reply when switching threads
+  useEffect(() => {
+    setQuotedText(null);
+  }, [activeThread?.id]);
+
+  // Synchronize empty DOM value & auto-resize composer textarea before paint
+  useLayoutEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
+    if (draft === "" && !isComposingRef.current && el.value !== "") {
+      el.value = "";
+    }
     el.style.height = "auto";
     el.style.height = `${Math.min(192, Math.max(32, el.scrollHeight))}px`;
   }, [draft]);
@@ -289,23 +322,125 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     });
   }, [turns, hiddenTurnIds, inChatQuery]);
 
+  const clearComposerInput = (wasComposing: boolean) => {
+    if (wasComposing) {
+      discardCompositionRef.current = true;
+      if (discardTimerRef.current !== null) {
+        window.clearTimeout(discardTimerRef.current);
+      }
+      discardTimerRef.current = window.setTimeout(() => {
+        discardCompositionRef.current = false;
+        discardTimerRef.current = null;
+      }, 150);
+      textareaRef.current?.blur();
+    }
+    onDraftChange("");
+    const el = textareaRef.current;
+    if (el) {
+      if (wasComposing && el.value !== "") {
+        el.value = "";
+      }
+      el.style.height = "auto";
+      el.style.height = `${Math.min(192, Math.max(32, el.scrollHeight))}px`;
+    }
+  };
+
   const handleSubmit = async () => {
-    const trimmed = draft.trim();
+    if (streamingTurn || submittingRef.current) return;
+    const wasComposing = isComposingRef.current;
+    const rawValue = wasComposing ? (textareaRef.current?.value ?? draft) : draft;
+    const trimmed = rawValue.trim();
     if (!trimmed && attachments.length === 0) return;
     if (showSlashMenu && slashMatches[slashIndex]) {
       const cmd = slashMatches[slashIndex].cmd;
-      onDraftChange("");
+      setQuotedText(null);
+      clearComposerInput(wasComposing);
       onExecuteSlashCommand(cmd);
       return;
     }
     const finalPrompt = quotedText
       ? `> ${quotedText.slice(0, 220).replace(/\n/g, " ")}\n\n${trimmed}`
       : trimmed;
+    submittingRef.current = true;
     setQuotedText(null);
-    await onSendMessage(finalPrompt);
+    clearComposerInput(wasComposing);
+    try {
+      await onSendMessage(finalPrompt);
+    } finally {
+      submittingRef.current = false;
+    }
+  };
+
+  const isImeComposingEvent = (e: React.KeyboardEvent<HTMLTextAreaElement>): boolean => {
+    const native = e.nativeEvent;
+    return (
+      native.isComposing ||
+      isComposingRef.current ||
+      compositionJustEndedRef.current ||
+      e.keyCode === 229 ||
+      native.keyCode === 229
+    );
+  };
+
+  const handleCompositionStart = () => {
+    isComposingRef.current = true;
+    discardCompositionRef.current = false;
+    compositionJustEndedRef.current = false;
+    if (compositionEndTimerRef.current !== null) {
+      window.clearTimeout(compositionEndTimerRef.current);
+      compositionEndTimerRef.current = null;
+    }
+    if (discardTimerRef.current !== null) {
+      window.clearTimeout(discardTimerRef.current);
+      discardTimerRef.current = null;
+    }
+  };
+
+  const handleCompositionEnd = (e: React.CompositionEvent<HTMLTextAreaElement>) => {
+    isComposingRef.current = false;
+    if (discardCompositionRef.current) {
+      if (discardTimerRef.current !== null) {
+        window.clearTimeout(discardTimerRef.current);
+      }
+      discardTimerRef.current = window.setTimeout(() => {
+        discardCompositionRef.current = false;
+        discardTimerRef.current = null;
+      }, 0);
+      if (e.currentTarget.value !== "") {
+        e.currentTarget.value = "";
+      }
+      onDraftChange("");
+      return;
+    }
+    compositionJustEndedRef.current = true;
+    if (compositionEndTimerRef.current !== null) {
+      window.clearTimeout(compositionEndTimerRef.current);
+    }
+    compositionEndTimerRef.current = window.setTimeout(() => {
+      compositionJustEndedRef.current = false;
+      compositionEndTimerRef.current = null;
+    }, 0);
+    const nextVal = e.currentTarget.value;
+    if (nextVal !== draft) {
+      onDraftChange(nextVal);
+    }
+  };
+
+  const handleComposerChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
+    if (discardCompositionRef.current) {
+      if (e.target.value !== "") {
+        e.target.value = "";
+      }
+      onDraftChange("");
+      return;
+    }
+    onDraftChange(e.target.value);
   };
 
   const handleComposerKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (isImeComposingEvent(e)) {
+      return;
+    }
     if (showSlashMenu) {
       if (e.key === "ArrowDown") {
         e.preventDefault();
@@ -321,14 +456,15 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         e.preventDefault();
         const chosen = slashMatches[slashIndex];
         if (chosen) {
-          onDraftChange("");
+          setQuotedText(null);
+          clearComposerInput(false);
           onExecuteSlashCommand(chosen.cmd);
         }
         return;
       }
       if (e.key === "Escape") {
         e.preventDefault();
-        onDraftChange("");
+        clearComposerInput(false);
         return;
       }
     }
@@ -570,9 +706,10 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                 <button
                   type="button"
                   className="suggestion-card"
-                  onClick={() =>
-                    onDraftChange("分析 /home/agent/workspace/sales.json 销售数据并生成报告与空间看板")
-                  }
+                  onClick={() => {
+                    onDraftChange("分析 /home/agent/workspace/sales.json 销售数据并生成报告与空间看板");
+                    textareaRef.current?.focus();
+                  }}
                 >
                   <span className="suggestion-card-title">数据分析与空间看板</span>
                   <span className="suggestion-card-desc">在隔离云电脑运行脚本、生成 Markdown 报告与交互式 Space</span>
@@ -680,7 +817,10 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                         <button
                           type="button"
                           className="msg-action-pill"
-                          onClick={() => setQuotedText(turn.user_prompt)}
+                          onClick={() => {
+                            setQuotedText(turn.user_prompt);
+                            textareaRef.current?.focus();
+                          }}
                         >
                           <IconReply size={12} /> 引用
                         </button>
@@ -869,7 +1009,10 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                           type="button"
                           className="msg-action-pill"
                           data-testid={`quote-turn-${turn.id}`}
-                          onClick={() => setQuotedText(turn.reply.slice(0, 180))}
+                          onClick={() => {
+                            setQuotedText(turn.reply.slice(0, 180));
+                            textareaRef.current?.focus();
+                          }}
                         >
                           <IconReply size={12} /> 引用
                         </button>
@@ -1075,7 +1218,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                   data-testid={`slash-cmd-${item.cmd.slice(1)}`}
                   onMouseEnter={() => setSlashIndex(idx)}
                   onClick={() => {
-                    onDraftChange("");
+                    setQuotedText(null);
+                    clearComposerInput(isComposingRef.current);
                     onExecuteSlashCommand(item.cmd);
                   }}
                 >
@@ -1151,7 +1295,9 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                 data-testid="composer-input"
                 placeholder="发消息给 Enterprise PA，或输入 / 调出快捷指令…"
                 value={draft}
-                onChange={(e) => onDraftChange(e.target.value)}
+                onChange={handleComposerChange}
+                onCompositionStart={handleCompositionStart}
+                onCompositionEnd={handleCompositionEnd}
                 onKeyDown={handleComposerKeyDown}
                 onPaste={(e) => void handlePaste(e)}
               />
@@ -1162,6 +1308,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                     type="button"
                     className="composer-stop-btn"
                     data-testid="hatch-composer-stop-button"
+                    data-hatch-composer-action="stop"
                     title="停止生成"
                     onClick={onAbortMessage}
                   >
@@ -1172,6 +1319,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                     type="button"
                     className="composer-send-btn"
                     data-testid="composer-send-button"
+                    data-hatch-composer-action="send"
                     title="发送"
                     disabled={!draft.trim() && attachments.length === 0}
                     onClick={() => void handleSubmit()}

@@ -283,7 +283,7 @@ class RealChromeDriver {
   async dispatchKey(
     selector: string | null,
     key: string,
-    opts?: { metaKey?: boolean; ctrlKey?: boolean },
+    opts?: { metaKey?: boolean; ctrlKey?: boolean; shiftKey?: boolean; isComposing?: boolean; keyCode?: number },
   ): Promise<void> {
     await this.eval(
       `(() => {
@@ -293,6 +293,9 @@ class RealChromeDriver {
           key: ${JSON.stringify(key)},
           metaKey: ${Boolean(opts?.metaKey)},
           ctrlKey: ${Boolean(opts?.ctrlKey)},
+          shiftKey: ${Boolean(opts?.shiftKey)},
+          isComposing: ${Boolean(opts?.isComposing)},
+          keyCode: ${opts?.keyCode ?? 0},
           bubbles: true,
           cancelable: true
         }));
@@ -681,12 +684,40 @@ async function main() {
       '[data-testid="composer-input"]',
       "分析 /home/agent/workspace/sales.json 销售数据并生成报告和空间看板",
     );
-    await chrome.click('[data-testid="composer-send-button"]');
+    await chrome.click('[data-hatch-composer-action="send"]');
+
+    // Regression check: composer input & attachment strip MUST clear IMMEDIATELY upon Send click
+    const composerImmediateAfterSendClick = await chrome.eval<{ value: string; hasAttachments: boolean; height: number }>(
+      `(() => {
+        const ta = document.querySelector('[data-testid="composer-input"]');
+        return {
+          value: ta ? ta.value : '__MISSING__',
+          hasAttachments: !!document.querySelector('.composer-attachments-strip'),
+          height: ta ? Math.round(ta.getBoundingClientRect().height) : -1,
+        };
+      })()`,
+    );
+    runner.assert(
+      "case3_composer_cleared_immediately_on_send_click",
+      composerImmediateAfterSendClick.value === "" &&
+        !composerImmediateAfterSendClick.hasAttachments &&
+        composerImmediateAfterSendClick.height <= 44,
+      composerImmediateAfterSendClick,
+    );
 
     await chrome.waitFor(
-      `document.querySelectorAll('[data-testid="hatch-sandbox-file-card"]').length >= 2 && !!document.querySelector('[data-testid="hatch-space-proposal-card"]')`,
+      `document.querySelectorAll('[data-testid="hatch-sandbox-file-card"]').length >= 2 && !!document.querySelector('[data-testid="hatch-space-proposal-card"]') && !!document.querySelector('[data-hatch-composer-action="send"]')`,
       30_000,
       "file-and-space-cards",
+    );
+    await sleep(250);
+    const composerAfterSendStreamSettled = await chrome.eval<string>(
+      `document.querySelector('[data-testid="composer-input"]')?.value ?? '__MISSING__'`,
+    );
+    runner.assert(
+      "case3_composer_stays_empty_after_stream_and_thread_refresh",
+      composerAfterSendStreamSettled === "",
+      { composerAfterSendStreamSettled },
     );
 
     const bubbleColor = await chrome.eval<string>(
@@ -1142,22 +1173,116 @@ async function main() {
       "incognito-badge-and-strip-visible",
     );
 
-    // Send 3 turns (2 verbose diagnostic steps + 1 incognito canary) so `/compact` demonstrates REAL token reduction!
+    // Send 3 turns (2 verbose diagnostic steps + 1 incognito Chinese canary) so `/compact` demonstrates REAL token reduction,
+    // while also regression-testing Send-button clear (with quoted reply), macOS IME Enter guard, Enter submit clear, height reset,
+    // and staying empty after streaming + thread refresh!
     const case10Messages = [
       "VERBOSE_TOOL_STEP_1 PROJECT_CODE_UX10_ALPHA",
       "VERBOSE_TOOL_STEP_2 check status",
-      "INCOGNITO_CANARY_UX_CASE10 无痕测试消息",
+      "第一行中文测试\nINCOGNITO_CANARY_UX_CASE10 无痕测试消息",
     ];
     for (let idx = 0; idx < case10Messages.length; idx++) {
       await chrome.waitFor(`!!document.querySelector('[data-testid="composer-send-button"]')`, 8000, "send-btn-ready");
-      await chrome.fill('[data-testid="composer-input"]', case10Messages[idx]);
-      await chrome.click('[data-testid="composer-send-button"]');
+
+      if (idx === 1) {
+        // Quote previous turn before sending via Send button to verify quoted reply + input clear together
+        await chrome.click('[data-testid^="quote-turn-"]');
+        await chrome.waitFor(`!!document.querySelector('[data-testid="composer-quote-strip"]')`, 3000, "quote-strip-visible");
+        await chrome.fill('[data-testid="composer-input"]', case10Messages[idx]);
+        await chrome.click('[data-hatch-composer-action="send"]');
+        const quoteAndInputCleared = await chrome.eval<{ value: string; hasQuote: boolean }>(`(() => {
+          const ta = document.querySelector('[data-testid="composer-input"]');
+          return {
+            value: ta ? ta.value : '__MISSING__',
+            hasQuote: !!document.querySelector('[data-testid="composer-quote-strip"]'),
+          };
+        })()`);
+        runner.assert(
+          "case10_composer_and_quote_cleared_immediately_on_send",
+          quoteAndInputCleared.value === "" && !quoteAndInputCleared.hasQuote,
+          quoteAndInputCleared,
+        );
+      } else if (idx === 2) {
+        // Multiline Chinese message + IME composition guard + Enter submit clear + height reset
+        await chrome.fill('[data-testid="composer-input"]', case10Messages[idx]);
+        const multiHeightBefore = await chrome.eval<number>(
+          `Math.round(document.querySelector('[data-testid="composer-input"]').getBoundingClientRect().height)`,
+        );
+        // Simulate active macOS Chinese IME composition: Enter during composition MUST NOT submit or wipe input!
+        await chrome.eval(`(() => {
+          const ta = document.querySelector('[data-testid="composer-input"]');
+          ta.focus();
+          ta.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: '无痕测试消息' }));
+        })()`);
+        await chrome.dispatchKey('[data-testid="composer-input"]', "Enter", { isComposing: true, keyCode: 229 });
+        const midCompositionState = await chrome.eval<{ value: string; streaming: boolean; turns: number }>(`(() => {
+          const ta = document.querySelector('[data-testid="composer-input"]');
+          return {
+            value: ta ? ta.value : '__MISSING__',
+            streaming: !!document.querySelector('[data-testid="hatch-streaming-turn"]'),
+            turns: document.querySelectorAll('[data-testid^="chat-turn-"]').length,
+          };
+        })()`);
+        runner.assert(
+          "case10_ime_enter_during_composition_does_not_submit",
+          !midCompositionState.streaming && midCompositionState.turns === idx && midCompositionState.value === case10Messages[idx],
+          midCompositionState,
+        );
+
+        // End IME composition (including Safari same-tick keyCode=229 guard)
+        await chrome.eval(`(() => {
+          const ta = document.querySelector('[data-testid="composer-input"]');
+          ta.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '无痕测试消息' }));
+          ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', keyCode: 229, isComposing: false, bubbles: true, cancelable: true }));
+        })()`);
+        const safariPostCompState = await chrome.eval<{ streaming: boolean; turns: number; value: string }>(`(() => {
+          const ta = document.querySelector('[data-testid="composer-input"]');
+          return {
+            streaming: !!document.querySelector('[data-testid="hatch-streaming-turn"]'),
+            turns: document.querySelectorAll('[data-testid^="chat-turn-"]').length,
+            value: ta ? ta.value : '__MISSING__',
+          };
+        })()`);
+        runner.assert(
+          "case10_safari_same_tick_post_composition_enter_ignored",
+          !safariPostCompState.streaming && safariPostCompState.turns === idx && safariPostCompState.value === case10Messages[idx],
+          safariPostCompState,
+        );
+
+        // Next macrotask: real Enter submits the Chinese message & clears textarea + resets height IMMEDIATELY!
+        await sleep(20);
+        await chrome.dispatchKey('[data-testid="composer-input"]', "Enter", { isComposing: false, keyCode: 13 });
+        const afterEnterImmediate = await chrome.eval<{ value: string; height: number }>(`(() => {
+          const ta = document.querySelector('[data-testid="composer-input"]');
+          return {
+            value: ta ? ta.value : '__MISSING__',
+            height: ta ? Math.round(ta.getBoundingClientRect().height) : -1,
+          };
+        })()`);
+        runner.assert(
+          "case10_chinese_enter_submit_clears_input_and_resets_height_immediately",
+          afterEnterImmediate.value === "" && multiHeightBefore > 48 && afterEnterImmediate.height <= 44,
+          { multiHeightBefore, afterEnterImmediate },
+        );
+      } else {
+        await chrome.fill('[data-testid="composer-input"]', case10Messages[idx]);
+        await chrome.click('[data-testid="composer-send-button"]');
+      }
+
       await chrome.waitFor(
         `document.querySelectorAll('[data-testid^="chat-turn-"]').length >= ${idx + 1} && !!document.querySelector('[data-testid="composer-send-button"]')`,
         15_000,
         `incognito-turn-${idx + 1}-settled`,
       );
-      await sleep(120);
+      await sleep(200);
+      const valAfterSettle = await chrome.eval<string>(
+        `document.querySelector('[data-testid="composer-input"]')?.value ?? '__MISSING__'`,
+      );
+      runner.assert(
+        `case10_composer_stays_empty_after_turn_${idx + 1}_settled`,
+        valAfterSettle === "",
+        { idx, valAfterSettle },
+      );
     }
 
     await chrome.click('[data-testid="chat-compact-context-btn"]');
