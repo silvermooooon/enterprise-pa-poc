@@ -1,4 +1,4 @@
-import { extractDomain, sanitizeSearchUrl, type WebSearchMode, type WebSearchResultItem } from "./webfetch.ts";
+import { extractDomain, sanitizeSearchUrl, sanitizeUrlsInText, type WebSearchMode, type WebSearchResultItem } from "./webfetch.ts";
 
 export interface ToolDef {
   name: string;
@@ -620,6 +620,24 @@ export class MockLLMProvider implements LLMProvider {
         provider: this.name,
         model: this.model,
         content: "你好！前台助手一直在线。有什么想聊的或需要我派后台去查的，直接告诉我即可。",
+        tool_calls: [],
+      };
+    }
+
+    // Stage 8 Pattern W0b: Slow foreground tool execution for deterministic ALS overlap serialization test
+    if (/SLOW_FG_TOOL_TEST/i.test(lastUser)) {
+      if (step === 0) {
+        return {
+          provider: this.name,
+          model: this.model,
+          content: "正在执行前台耗时工具调用…",
+          tool_calls: [mkCall("shell_exec", { cmd: "sleep 1.4 && echo SLOW_FG_DONE" })],
+        };
+      }
+      return {
+        provider: this.name,
+        model: this.model,
+        content: `前台耗时工具执行完成：${toolResults[0]?.content?.trim() ?? "SLOW_FG_DONE"}`,
         tool_calls: [],
       };
     }
@@ -1655,24 +1673,26 @@ export class OpenAICompatibleProvider implements LLMProvider {
         }
       } else if (item.type === "message") {
         if (typeof item.content === "string") {
-          textParts.push(item.content);
+          textParts.push(sanitizeUrlsInText(item.content));
         } else if (Array.isArray(item.content)) {
           for (const part of item.content) {
             if ((part.type === "output_text" || part.type === "text") && typeof part.text === "string") {
-              textParts.push(part.text);
+              textParts.push(sanitizeUrlsInText(part.text));
               for (const ann of part.annotations ?? []) {
                 if (ann.type === "url_citation" && ann.url && /^https?:\/\//i.test(ann.url)) {
                   const cleanUrl = sanitizeSearchUrl(ann.url);
                   const key = cleanUrl.toLowerCase();
                   const snippetCtx =
                     typeof ann.start_index === "number"
-                      ? part.text
-                          .slice(
-                            Math.max(0, ann.start_index - 140),
-                            Math.min(part.text.length, (ann.end_index ?? ann.start_index) + 140),
-                          )
-                          .replace(/\s+/g, " ")
-                          .trim()
+                      ? sanitizeUrlsInText(
+                          part.text
+                            .slice(
+                              Math.max(0, ann.start_index - 140),
+                              Math.min(part.text.length, (ann.end_index ?? ann.start_index) + 140),
+                            )
+                            .replace(/\s+/g, " ")
+                            .trim(),
+                        )
                       : "";
                   if (!seenCitationKeys.has(key)) {
                     seenCitationKeys.add(key);
@@ -1694,7 +1714,9 @@ export class OpenAICompatibleProvider implements LLMProvider {
       }
     }
 
-    const content = textParts.join("\n").trim() || (typeof data.output_text === "string" ? data.output_text : "");
+    const content =
+      textParts.join("\n").trim() ||
+      (typeof data.output_text === "string" ? sanitizeUrlsInText(data.output_text) : "");
     const usage: LLMUsage | undefined = data.usage
       ? {
           input_tokens: Number(data.usage.input_tokens ?? 0),

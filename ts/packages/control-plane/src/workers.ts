@@ -126,6 +126,7 @@ export interface WorkerToolDelegate {
     signal?: AbortSignal,
   ) => Promise<{ result: string; createdFile?: string }>;
   onWorkerCompleted: (worker: SubAgentWorker, activity: ActivityRun) => Promise<void>;
+  runDetached?: <T>(fn: () => T) => T;
 }
 
 const NATIVE_SEARCH_WORKER_SYSTEM_PROMPT = [
@@ -506,10 +507,14 @@ export class WorkerManager {
     });
     this.publishAvatarStatus(input.userId);
 
-    const p = this.runWorkerLoop(worker, activity!, ac, input.initialQueries).finally(() => {
-      this.runningPromises.delete(p);
+    const runInCleanContext = this.delegate.runDetached ?? (<T>(fn: () => T) => fn());
+    const loopPromise = runInCleanContext(() =>
+      this.runWorkerLoop(worker, activity!, ac, input.initialQueries),
+    );
+    const tracked = loopPromise.finally(() => {
+      this.runningPromises.delete(tracked);
     });
-    this.runningPromises.add(p);
+    this.runningPromises.add(tracked);
 
     return { worker: this.cloneWorker(worker), activity: fullActivity };
   }

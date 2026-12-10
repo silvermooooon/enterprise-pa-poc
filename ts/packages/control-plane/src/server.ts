@@ -236,6 +236,7 @@ export async function startControlPlaneServer(opts: ControlPlaneOptions): Promis
           () => harness.appendProactiveWorkerReply(worker.user_id, worker.thread_id, worker, activity),
         );
       },
+      runDetached: <T>(fn: () => T) => inbox.runDetached(fn),
     },
     workerStorePath,
   );

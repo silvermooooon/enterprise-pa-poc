@@ -81,6 +81,39 @@ export function sanitizeSearchUrl(rawUrl: string): string {
   }
 }
 
+/**
+ * Strip tracking query parameters (e.g. ?utm_source=openai / &utm_source=openai)
+ * from inline HTTP(S) URLs embedded in Markdown or plain text responses while
+ * preserving balanced parentheses and trailing sentence punctuation.
+ */
+export function sanitizeUrlsInText(text: string): string {
+  if (!text || !/https?:\/\//i.test(text)) return text;
+  return text.replace(/https?:\/\/[^\s<>"'`\[\]\u3000-\u303f\uff00-\uffef\u4e00-\u9fff]+/gi, (match) => {
+    // Stop at the first unbalanced ')' (e.g., closing a Markdown [label](url) link)
+    let depth = 0;
+    let cutIdx = match.length;
+    for (let i = 0; i < match.length; i++) {
+      const ch = match[i];
+      if (ch === "(") {
+        depth++;
+      } else if (ch === ")") {
+        if (depth === 0) {
+          cutIdx = i;
+          break;
+        }
+        depth--;
+      }
+    }
+    let urlPart = match.slice(0, cutIdx);
+    let suffix = match.slice(cutIdx);
+    while (urlPart.length > 0 && /[.,;:!?]$/.test(urlPart)) {
+      suffix = urlPart.slice(-1) + suffix;
+      urlPart = urlPart.slice(0, -1);
+    }
+    return sanitizeSearchUrl(urlPart) + suffix;
+  });
+}
+
 function decodeHtmlEntities(input: string): string {
   return input
     .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")

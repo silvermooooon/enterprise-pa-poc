@@ -326,14 +326,14 @@ async function main() {
                 content: [
                   {
                     type: "output_text",
-                    text: "根据官网公告，流放之路1宠物升级卷轴不能在流放之路2中使用。",
+                    text: "根据 [官网公告](https://poe2.qq.com/news/994289.shtml?utm_source=openai) 与 [社区帖](https://www.caimogu.cc/post/2535853.html?ref=1&utm_source=openai)，流放之路1宠物升级卷轴不能在流放之路2中使用。",
                     annotations: [
                       {
                         type: "url_citation",
                         url: "https://poe2.qq.com/news/994289.shtml?utm_source=openai",
                         title: "《流放之路：降临》官方公告",
                         start_index: 0,
-                        end_index: 30,
+                        end_index: 70,
                       },
                     ],
                   },
@@ -411,7 +411,11 @@ async function main() {
           nativeRes.native_web_search_calls![0].sources.length === 2 &&
           nativeRes.native_web_search_calls![0].sources.every((s) => !s.url.includes("utm_source")) &&
           (nativeRes.citations?.length ?? 0) === 1 &&
-          nativeRes.citations![0].url === "https://poe2.qq.com/news/994289.shtml",
+          nativeRes.citations![0].url === "https://poe2.qq.com/news/994289.shtml" &&
+          !nativeRes.content.includes("utm_source") &&
+          nativeRes.content.includes("[官网公告](https://poe2.qq.com/news/994289.shtml)") &&
+          nativeRes.content.includes("[社区帖](https://www.caimogu.cc/post/2535853.html?ref=1)") &&
+          !(nativeRes.citations![0].snippet ?? "").includes("utm_source"),
         {
           responsesMode: setOpenAiResp.data.web_search_mode,
           chatMode: setChatResp.data.web_search_mode,
@@ -419,6 +423,7 @@ async function main() {
           sentInclude,
           nativeCalls: nativeRes.native_web_search_calls?.length,
           citations: nativeRes.citations,
+          sanitizedContent: nativeRes.content,
         },
       );
     } finally {
@@ -756,6 +761,96 @@ async function main() {
         status: fbFinal?.status,
         steps: fbFinal?.subagents[0]?.steps.map((s) => `${s.kind}:${s.status}`),
         summarySnippet: fbFinal?.summary?.slice(0, 200),
+      },
+    );
+
+    // =========================================================================
+    // 8b. MAJOR-R2-1 Regression: Deterministic ALS Overlap Serialization Test
+    //     - Spawn worker (~500ms) inside EventInbox ALS context
+    //     - Immediately start slow foreground shell_exec (~1.4s) so onWorkerCompleted
+    //       fires smack in the middle of the foreground tool call
+    //     - Assert ZERO assistant(tool_calls) -> assistant(proactive) -> tool interleaving!
+    // =========================================================================
+    mockLlm.setNativeWebSearchEnabled(true);
+    const overlapAck = await jsonReq<{ turn: { worker_id?: string; activity_id?: string } }>(
+      `${cp.baseUrl}/api/v1/users/${userId}/threads/main/chat`,
+      {
+        method: "POST",
+        body: JSON.stringify({ prompt: "WEB_RESEARCH_TEST ALS_OVERLAP_SERIALIZATION_CHECK" }),
+      },
+    );
+    const overlapWorkerId = overlapAck.data.turn.worker_id ?? "";
+    const overlapActId = overlapAck.data.turn.activity_id ?? "";
+
+    // Immediately fire slow foreground tool turn (~1.4s) so the ~500ms worker finishes mid-tool!
+    const slowFgRes = await jsonReq<{ reply: string }>(
+      `${cp.baseUrl}/api/v1/users/${userId}/threads/main/chat`,
+      {
+        method: "POST",
+        body: JSON.stringify({ prompt: "SLOW_FG_TOOL_TEST" }),
+      },
+    );
+
+    // Wait for the queued proactive reply to drain right after SLOW_FG_TOOL_TEST releases the lock
+    let overlapActFinal: ActivityRunWithSubagents | null = null;
+    for (let i = 0; i < 40; i++) {
+      const check = await jsonReq<ActivityRunWithSubagents>(
+        `${cp.baseUrl}/api/v1/users/${userId}/activities/${encodeURIComponent(overlapActId)}`,
+      );
+      if (check.data.status === "completed") {
+        overlapActFinal = check.data;
+        break;
+      }
+      await sleep(150);
+    }
+    await sleep(250);
+
+    const msgsAfterOverlap = await jsonReq<{
+      turns: Array<{ id: string; proactive?: boolean; worker_id?: string; reply: string }>;
+      messages: Array<{ role: string; content?: string; tool_calls?: Array<{ id: string }>; tool_call_id?: string }>;
+    }>(`${cp.baseUrl}/api/v1/users/${userId}/threads/main/messages`);
+
+    const overlapHist = msgsAfterOverlap.data.messages ?? [];
+    let overlapInterleavedViolation = false;
+    for (let i = 0; i < overlapHist.length; i++) {
+      const m = overlapHist[i];
+      if (m.role === "assistant" && Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
+        const expectedIds = new Set(m.tool_calls.map((tc) => tc.id));
+        for (let k = 1; k <= m.tool_calls.length; k++) {
+          const next = overlapHist[i + k];
+          if (!next || next.role !== "tool" || (next.tool_call_id && !expectedIds.has(next.tool_call_id))) {
+            overlapInterleavedViolation = true;
+            break;
+          }
+        }
+      }
+    }
+    const slowFgMsgIdx = overlapHist.findIndex(
+      (m) => m.role === "assistant" && typeof m.content === "string" && m.content.includes("SLOW_FG_DONE"),
+    );
+    const overlapProactiveTurn = msgsAfterOverlap.data.turns.find(
+      (t) => t.proactive === true && t.worker_id === overlapWorkerId,
+    );
+    const overlapProactiveMsgIdx = overlapHist.findIndex(
+      (m, idx) => idx > slowFgMsgIdx && m.role === "assistant" && typeof m.content === "string" && m.content.includes("ALS_OVERLAP_SERIALIZATION_CHECK"),
+    );
+
+    runner.assert(
+      "als_overlap_worker_completion_queues_cleanly_behind_active_foreground_tool",
+      slowFgRes.status === 200 &&
+        slowFgRes.data.reply.includes("SLOW_FG_DONE") &&
+        Boolean(overlapActFinal && overlapActFinal.status === "completed") &&
+        Boolean(overlapProactiveTurn) &&
+        !overlapInterleavedViolation &&
+        slowFgMsgIdx >= 0 &&
+        overlapProactiveMsgIdx > slowFgMsgIdx,
+      {
+        slowFgStatus: slowFgRes.status,
+        overlapActStatus: overlapActFinal?.status,
+        overlapProactiveFound: Boolean(overlapProactiveTurn),
+        overlapInterleavedViolation,
+        slowFgMsgIdx,
+        overlapProactiveMsgIdx,
       },
     );
 

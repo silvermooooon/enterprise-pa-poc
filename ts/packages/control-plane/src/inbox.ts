@@ -40,10 +40,18 @@ export class EventInbox {
   private queuesByUser = new Map<string, QueuedWork[]>();
   private activeUsers = new Set<string>();
   private seenDedupKeys = new Map<string, string>(); // `${userId}:${dedupKey}` -> eventId
-  private activeContext = new AsyncLocalStorage<string>();
+  private activeContext = new AsyncLocalStorage<{ userId: string; active: boolean }>();
 
   constructor(private readonly storePath?: string) {
     this.load();
+  }
+
+  /**
+   * Run a detached async kickoff (e.g. background SubAgentWorker) completely outside
+   * any active EventInbox AsyncLocalStorage context so it never inherits a turn lock token.
+   */
+  runDetached<T>(fn: () => T): T {
+    return this.activeContext.exit(fn);
   }
 
   list(userId?: string, limit = 50): InboxEventRecord[] {
@@ -126,9 +134,11 @@ export class EventInbox {
     this.trimHistory();
     this.persist();
 
-    // Blocker #4 fix: Re-entrant execution within the same user's active EventInbox worker runs inline
-    // instead of deadlocking behind its own per-user lock (e.g., cron/chat/prompt tracker calling tracker_check_now).
-    if (this.activeContext.getStore() === input.user_id) {
+    // Blocker #4 + MAJOR-R2-1 fix: Re-entrant execution within the same user's currently active
+    // EventInbox turn runs inline instead of deadlocking (e.g., tracker_check_now inside chat/cron),
+    // while detached background callbacks (proactive_reply or any post-turn token) MUST queue cleanly.
+    const activeStore = this.activeContext.getStore();
+    if (activeStore?.active === true && activeStore.userId === input.user_id && input.source !== "proactive_reply") {
       record.status = "processing";
       record.started_at = new Date().toISOString();
       this.persist();
@@ -185,7 +195,14 @@ export class EventInbox {
         item.record.started_at = new Date().toISOString();
         this.persist();
         try {
-          const out = await this.activeContext.run(userId, () => item.handler());
+          const token = { userId, active: true };
+          const out = await this.activeContext.run(token, async () => {
+            try {
+              return await item.handler();
+            } finally {
+              token.active = false;
+            }
+          });
           item.record.status = "done";
           item.record.finished_at = new Date().toISOString();
           item.record.result_summary =
