@@ -1,5 +1,7 @@
 # 企业内部 Personal Agent（类 Meta Muse）深度技术调研、本地同构 PoC 架构规格与验收脚本设计
 
+> **历史 PoC 规格**　后续开发以 [Enterprise PA 产品原意与总体架构](enterprise-pa-design.md) 为准。本文保留早期虚拟化、浏览器与测试设计。共享控制面运行 Harness、自建生产 VM 调度和进程内定时方案已由新的目标架构取代。
+
 > **日期**：2026-12-10
 > **目标**：参考 Meta Muse 及主流开源方案，在本机（Apple M1 Max, 32 GiB RAM, macOS 15.6.1）落地一套**与生产 Linux Firecracker/Cloud Hypervisor 同技术架构**的 Personal Agent 第一版 PoC，重点攻克：**每用户独立云端电脑、算力共享与超卖、真挂起恢复（RAM + 磁盘）、CoW 资源复用、浏览器实时接管、零明文凭证出口替换**，并为每项核心能力配备**独立自动化验收脚本**。
 > **就绪评估结论**：**7/7 项开发就绪门槛通过（READY FOR DEVELOPMENT）**（含 1 项明确标出的 Day-0 30 分钟实机内核启动验证）。

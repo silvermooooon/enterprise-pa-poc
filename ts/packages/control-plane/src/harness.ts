@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import path from "node:path";
+import { runLoop } from "../../runtime/src/loop.ts";
 import { CDPClient, discoverPageTarget } from "./cdp-client.ts";
 import type { UserEventBus } from "./events.ts";
 import type { BrowserCellEndpoint, CDPProxyClient, SandboxdClient } from "./index.ts";
@@ -1346,7 +1347,6 @@ export class AgentHarness {
     let spawnedActivityId: string | undefined;
     let spawnedWorkerId: string | undefined;
     let finalReply = "";
-    let aborted = false;
 
     const recordArtifact = (art: TurnArtifact) => {
       const key = `${art.kind}:${art.path}`;
@@ -1356,146 +1356,112 @@ export class AgentHarness {
       emit({ event: "artifact", data: art });
     };
 
-    for (let i = 0; i < maxSteps; i++) {
-      if (opts?.signal?.aborted) {
-        aborted = true;
-        finalReply = finalReply || "已停止当前生成任务。";
-        break;
-      }
+    try {
+      finalReply = await runLoop({
+        provider: this.llm,
+        history: activeHistory,
+        tools: AGENT_TOOLS,
+        maxSteps,
+        signal: opts?.signal,
+        shouldStop: () => takeoverRequested,
+        preparePrompt: () => {
+          emit({ event: "status", data: { message: "正在思考…" } });
+          const masked = buildMaskedPromptHistory(activeHistory, 3);
+          if (this.memory && masked.maskedCount > 0) {
+            this.memory.recordMasking(userId, thread.id, masked.maskedCount);
+          }
+          return memoryContextBlock
+            ? [masked.messages[0], { role: "system", content: memoryContextBlock }, ...masked.messages.slice(1)]
+            : masked.messages;
+        },
+        onResponse: (resp) => {
+          if (resp.api_mode) {
+            apiMode = resp.api_mode;
+            telemetry.llm_api_mode = resp.api_mode;
+          }
+          if (resp.response_id) {
+            responseIds.push(resp.response_id);
+            telemetry.response_ids.push(resp.response_id);
+          }
+          if (resp.usage) {
+            turnUsage.input_tokens += resp.usage.input_tokens;
+            turnUsage.output_tokens += resp.usage.output_tokens;
+            turnUsage.total_tokens += resp.usage.total_tokens;
+            telemetry.usage.input_tokens += resp.usage.input_tokens;
+            telemetry.usage.output_tokens += resp.usage.output_tokens;
+            telemetry.usage.total_tokens += resp.usage.total_tokens;
+            telemetry.total_tokens = telemetry.usage.total_tokens;
+          }
+        },
+        execute: async (tc) => {
+          const stepId = `step_${steps.length + 1}_${crypto.randomBytes(3).toString("hex")}`;
+          const label = describeToolStep(tc.name, tc.arguments);
+          emit({ event: "tool_start", data: { step_id: stepId, tool: tc.name, label, args: tc.arguments } });
 
-      emit({ event: "status", data: { message: "正在思考…" } });
-      let resp;
-      try {
-        // Apply observation masking / stale tool-result clearing before sending to LLM
-        const masked = buildMaskedPromptHistory(activeHistory, 3);
-        if (this.memory && masked.maskedCount > 0) {
-          this.memory.recordMasking(userId, thread.id, masked.maskedCount);
-        }
-        const promptMessages: ChatMessage[] = memoryContextBlock
-          ? [masked.messages[0], { role: "system", content: memoryContextBlock }, ...masked.messages.slice(1)]
-          : masked.messages;
-        resp = await this.llm.complete(promptMessages, AGENT_TOOLS, {
-          signal: opts?.signal,
-          reasoningEffort: "low",
-        });
-      } catch (err) {
-        if (opts?.signal?.aborted) {
-          aborted = true;
-          finalReply = finalReply || "已停止当前生成任务。";
-          break;
-        }
-        throw err;
-      }
+          const stepStart = Date.now();
+          const resultStr = await this.executeTool(
+            userId,
+            thread.id,
+            thread.incognito,
+            tc.name,
+            tc.arguments,
+            spacesCreated,
+            recordArtifact,
+            (reason) => {
+              takeoverRequested = true;
+              takeoverReason = reason;
+              emit({ event: "takeover_required", data: { reason } });
+            },
+            opts?.signal,
+          );
+          const durationMs = Date.now() - stepStart;
+          const { ok, summary } = summarizeToolResult(tc.name, resultStr);
+          if (tc.name === "spawn_worker") {
+            try {
+              const parsedSpawn = JSON.parse(resultStr) as { activity_id?: string; worker_id?: string };
+              if (parsedSpawn.activity_id) spawnedActivityId = parsedSpawn.activity_id;
+              if (parsedSpawn.worker_id) spawnedWorkerId = parsedSpawn.worker_id;
+            } catch {}
+          }
 
-      if (resp.api_mode) {
-        apiMode = resp.api_mode;
-        telemetry.llm_api_mode = resp.api_mode;
-      }
-      if (resp.response_id) {
-        responseIds.push(resp.response_id);
-        telemetry.response_ids.push(resp.response_id);
-      }
-      if (resp.usage) {
-        turnUsage.input_tokens += resp.usage.input_tokens;
-        turnUsage.output_tokens += resp.usage.output_tokens;
-        turnUsage.total_tokens += resp.usage.total_tokens;
-        telemetry.usage.input_tokens += resp.usage.input_tokens;
-        telemetry.usage.output_tokens += resp.usage.output_tokens;
-        telemetry.usage.total_tokens += resp.usage.total_tokens;
-        telemetry.total_tokens = telemetry.usage.total_tokens;
-      }
-
-      if (resp.tool_calls.length === 0) {
-        finalReply = resp.content;
-        activeHistory.push({
-          role: "assistant",
-          content: finalReply,
-          ...(resp.raw_output_items ? { raw_output_items: resp.raw_output_items } : {}),
-        });
-        break;
-      }
-
-      activeHistory.push({
-        role: "assistant",
-        content: resp.content,
-        tool_calls: resp.tool_calls,
-        ...(resp.raw_output_items ? { raw_output_items: resp.raw_output_items } : {}),
-      });
-
-      for (const tc of resp.tool_calls) {
-        if (opts?.signal?.aborted) {
-          aborted = true;
-          break;
-        }
-        const stepId = `step_${steps.length + 1}_${crypto.randomBytes(3).toString("hex")}`;
-        const label = describeToolStep(tc.name, tc.arguments);
-        emit({ event: "tool_start", data: { step_id: stepId, tool: tc.name, label, args: tc.arguments } });
-
-        const stepStart = Date.now();
-        const resultStr = await this.executeTool(
-          userId,
-          thread.id,
-          thread.incognito,
-          tc.name,
-          tc.arguments,
-          spacesCreated,
-          recordArtifact,
-          (reason) => {
-            takeoverRequested = true;
-            takeoverReason = reason;
-            emit({ event: "takeover_required", data: { reason } });
-          },
-          opts?.signal,
-        );
-        const durationMs = Date.now() - stepStart;
-        const { ok, summary } = summarizeToolResult(tc.name, resultStr);
-        if (tc.name === "spawn_worker") {
-          try {
-            const parsedSpawn = JSON.parse(resultStr) as { activity_id?: string; worker_id?: string };
-            if (parsedSpawn.activity_id) spawnedActivityId = parsedSpawn.activity_id;
-            if (parsedSpawn.worker_id) spawnedWorkerId = parsedSpawn.worker_id;
-          } catch {}
-        }
-
-        const stepObj: TurnStep = {
-          step_id: stepId,
-          tool: tc.name,
-          label,
-          args: tc.arguments,
-          ok,
-          summary,
-          result: resultStr,
-          duration_ms: durationMs,
-        };
-        steps.push(stepObj);
-        traces.push({ tool: tc.name, args: tc.arguments, result: resultStr });
-        telemetry.tool_calls_executed.push({ turn: turnNumber, tool: tc.name, args: tc.arguments });
-        activeHistory.push({ role: "tool", tool_call_id: tc.id, name: tc.name, content: resultStr });
-
-        emit({
-          event: "tool_end",
-          data: {
+          const stepObj: TurnStep = {
             step_id: stepId,
             tool: tc.name,
             label,
+            args: tc.arguments,
             ok,
             summary,
             result: resultStr,
             duration_ms: durationMs,
-          },
-        });
-      }
+          };
+          steps.push(stepObj);
+          traces.push({ tool: tc.name, args: tc.arguments, result: resultStr });
+          telemetry.tool_calls_executed.push({ turn: turnNumber, tool: tc.name, args: tc.arguments });
 
-      if (aborted) {
-        finalReply = finalReply || "已停止当前生成任务。";
-        break;
-      }
-
-      if (takeoverRequested) {
-        finalReply = `已暂停浏览器自动操作，等待你完成人工接管：${takeoverReason}`;
-        activeHistory.push({ role: "assistant", content: finalReply });
-        break;
-      }
+          emit({
+            event: "tool_end",
+            data: {
+              step_id: stepId,
+              tool: tc.name,
+              label,
+              ok,
+              summary,
+              result: resultStr,
+              duration_ms: durationMs,
+            },
+          });
+          return { content: resultStr, ok };
+        },
+      });
+    } catch (err) {
+      if (!opts?.signal?.aborted) throw err;
+    }
+    const aborted = opts?.signal?.aborted ?? false;
+    if (aborted) {
+      finalReply = "已停止当前生成任务。";
+    } else if (takeoverRequested) {
+      finalReply = `已暂停浏览器自动操作，等待你完成人工接管：${takeoverReason}`;
+      activeHistory.push({ role: "assistant", content: finalReply });
     }
 
     const completedAt = new Date().toISOString();

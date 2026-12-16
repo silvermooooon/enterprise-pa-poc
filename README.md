@@ -1,8 +1,23 @@
 # enterprise-pa-poc
 
-Enterprise Personal Agent (Meta Muse-inspired) local-isomorphic PoC and AWS production-ready architecture implementation.
+**[Enterprise PA 产品原意与总体架构](docs/enterprise-pa-design.md)** 是产品、工程和验收的长期设计基线。请先阅读原始需求与目标架构。
 
-- **Pure TypeScript (Node 22) + Go stack** — zero third-language runtime dependencies.
+## 企业架构开发入口
+
+从[模块职责、运行方式与后续任务](docs/module-boundaries.md)开始。新路径由 [Go 服务](go/cmd/pa-local/main.go) 做授权与派发，[TypeScript Runtime](ts/packages/runtime/src/runtime.ts) 在 VM 内运行。开发入口使用合成身份、内存事项库和离线模拟模型，场内适配独立接入。
+
+```sh
+(cd go && TMPDIR=/tmp go test ./...)
+(cd ts && npm ci --ignore-scripts && npm run verify:enterprise)
+# 本地已准备下文的签名 sandboxd 和 golden image 后验证真实 VM
+(cd ts && npm run verify:enterprise:vm)
+```
+
+## 既有 PoC 与迁移参照
+
+下文的开发脚本、Web UI 和旧控制面保留原有路径。它们仍在宿主侧执行对话循环，不会充当企业入口的备用执行路径。
+
+- **TypeScript (Node 22) + Go stack** — zero third-language runtime dependencies.
 - **Dual-Backend `SandboxDriver`**:
   - **Local Apple Silicon (`AppleVzDriver`, `//go:build darwin`)**: Go `Code-Hex/vz/v3` (`VZLinuxBootLoader` + `no_net` hardware air-gap + `virtio-vsock` + `virtio-blk` + `virtio-balloon` + `virtio-entropy`), true RAM suspend/resume (`SaveMachineStateToPath` / `RestoreMachineStateFromURL` with 0 MiB suspended RSS), and APFS `cp -c` CoW disk cloning.
   - **Production Cloud (`FirecrackerDriver`, `//go:build linux`, AWS-first)**: Firecracker v1.15–v1.18+ HTTP-over-UDS (`track_dirty_pages`, balloon hinting/reporting, `Full`/`Diff` snapshots, `File`/`Uffd` restore with overrides, `posix_fadvise(DONTNEED)`, `dm-thin`/reflink, `cgroup v2`, AWS S3 cold snapshots, AWS KMS + Secrets Manager).
@@ -27,7 +42,7 @@ Enterprise Personal Agent (Meta Muse-inspired) local-isomorphic PoC and AWS prod
 │   ├── packages/
 │   │   ├── control-plane/   # Decoupled /api/v1 Backend (Side Chats, SSE streaming + Last-Event-ID events, 7x24 Scheduler, Agent Harness, CDP/RFB)
 │   │   └── web-ui/          # Meta Muse-inspired decoupled React + Vite SPA (Light/Dark, 3-column chat, inline cards, collapsible Workbench Drawer)
-│   └── verify/              # 7 real-microVM acceptance scripts + 6 real-browser UX cases (verify_ux_cases.ts) + run_all.ts
+│   └── verify/              # PoC verification scripts + 6 real-browser UX cases (verify_ux_cases.ts) + run_all.ts
 ├── deploy/aws/              # AWS EC2 (c8i/m8i/.metal) Firecracker + S3 + KMS deployment manifests
 └── scripts/dev.sh           # 1-command local stack startup
 ```
@@ -75,9 +90,9 @@ LLM_PROVIDER=openai OPENAI_API_KEY="sk-..." OPENAI_MODEL="gpt-6-luna" npm run ve
 LLM_PROVIDER=openai OPENAI_API_KEY="sk-..." OPENAI_MODEL="gpt-6-luna" npm run verify:06
 ```
 
-## Automated Verification Suite (7 Backend/VM Scripts + 6 Real-Browser UX Cases)
+## PoC Verification Suite
 
-Run all 7 real-microVM acceptance scripts end-to-end:
+Run the 10 PoC regression suites:
 ```bash
 cd ts
 npm run verify:all
@@ -118,4 +133,4 @@ npm run typecheck
 npm run build
 ```
 
-See [docs/architecture-blueprint.md](docs/architecture-blueprint.md) for the complete architecture specification and [docs/api-contract.md](docs/api-contract.md) for the decoupled multi-client `/api/v1` REST + SSE + WebSocket contract (Web / Desktop / Mobile).
+See [the product and architecture baseline](docs/enterprise-pa-design.md) for the target design, [the original PoC blueprint](docs/architecture-blueprint.md) for early experiments, and [the PoC API contract](docs/api-contract.md) for the existing multi-client interface.

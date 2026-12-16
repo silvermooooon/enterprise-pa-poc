@@ -1,5 +1,7 @@
 # Enterprise Personal Agent — Backend API Contract (`/api/v1`)
 
+> **PoC scope.** Read [the product and architecture baseline](enterprise-pa-design.md) before extending these endpoints. In the enterprise design, Gateway identity and current authorization govern every operation. A supplied user ID or local default cannot establish the caller's identity or Room permissions.
+
 This document specifies the strictly decoupled, platform-agnostic Backend API exposed by `@pa/control-plane` so **Web browsers**, **native Desktop apps**, and **Mobile apps** share a single canonical backend with zero server-side UI coupling.
 
 ## 1. Conventions & Multi-Client Headers

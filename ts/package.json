@@ -24,10 +24,14 @@
     "verify:memory": "tsx verify/verify_08_memory_dream_tracking.ts",
     "verify:ux": "tsx verify/verify_ux_cases.ts",
     "verify:all": "tsx verify/run_all.ts",
-    "verify:stage1": "tsx verify/run_all.ts --stage1"
+    "verify:stage1": "tsx verify/run_all.ts --stage1",
+    "build:runtime": "esbuild packages/runtime/src/local/guest.ts --bundle --platform=node --format=cjs --target=node20 --outfile=dist/pa-guest.cjs",
+    "verify:enterprise:vm": "npm run build:runtime && tsx verify/verify_enterprise_vm.ts",
+    "verify:enterprise": "tsx verify/verify_boundaries.ts && tsx verify/verify_runtime.ts && tsx verify/verify_10_agent_core.ts"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
+    "esbuild": "0.28.2",
     "tsx": "^4.19.2",
     "typescript": "^5.7.2"
   }
