@@ -41,7 +41,7 @@
 | 消息 | [im.Client](../go/internal/im/port.go) 发送、补读确认消息、按受众发布。适配端必须验证会话权限并映射群与 Room | 从聊天文本推定审批、把原生凭证给客户端 |
 | 事项和审批 | [work.Service](../go/internal/work/service.go) 持有 Policy 快照，检查状态与工件，要求 Store 原子提交，借 Executor 委派 | 调用具体 VM 驱动，按收到卡片的顺序决定审批 |
 | 专业能力 | [worker.Catalog](../go/internal/worker/worker.go) 解析版本、说明、基线及当前授权工具 | 常驻进程、成员个人密钥、自动扩大权限 |
-| 可靠调度 | [workflow](../go/internal/workflow/ports.go) 定义持久事件、待投递队列、计划和 Temporal 客户端边界 | 在工作流历史中写入私聊和工具原文，另造计时服务 |
+| 可靠调度 | [workflow](../go/internal/workflow/ports.go) 定义持久事件、待投递队列、计划和 Temporal 客户端边界。参见 [Workflow 详细设计（评审稿）](modules/workflow.md) | 在工作流历史中写入私聊和工具原文，另造计时服务 |
 | 运行派发 | [dispatch.Service](../go/internal/dispatch/service.go) 解析当前授权、组装请求、施加预算、检查回执和返回资格 | 解释提示词、调用模型、替事项宣布批准 |
 | VM 协议与实现 | [run](../go/internal/run/contract.go) 定义请求和回执。[sandbox](../go/internal/adapters/sandbox/transport.go) 对接本地 VM，按成员复用个人 VM，协作按尝试使用临时独立 VM | 将平台报文、地址、执行文件路径泄漏给产品接口 |
 | 开发用实现 | [local](../go/internal/adapters/local/) 的固定成员、演示 Worker、内存库 | 作为场内身份或持久化默认值 |
