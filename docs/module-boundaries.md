@@ -4,7 +4,7 @@
 
 当前有两个入口。**新增企业能力从 Go 的 pa-local 组合入口及 VM Runtime 开始**。旧 Web UI 与 TypeScript control-plane 继续运行已有 PoC，以便对照迁移。两条路径不互相转发，VM 服务不可用时新路径返回失败。新增模块无需全部部署成服务。
 
-**模块评审稿**　[01 持久调度与唤醒](modules/workflow.md)规定等待和投递的责任。[02 前后台与任务委派](modules/delegation.md)规定何时委派、复用个人流程、怎样交付成果及[如何观测与治理](modules/delegation.md#ops)。下图显示已实现路径，评审稿中的异步接口尚未落地。
+**模块评审稿**　[01 持久调度与唤醒](modules/workflow.md)规定等待和投递的责任。[02 前后台与任务委派](modules/delegation.md)规定何时委派、复用个人流程、怎样交付成果及[如何观测与治理](modules/delegation.md#ops)。[03 Memory 与 Dreaming](modules/memory.md)规定证据、版本和后台整理的边界。下图显示已实现路径，评审稿中的异步接口尚未落地。
 
 ## 1. 运行路径
 
@@ -57,7 +57,7 @@
 | [runtime](../ts/packages/runtime/src/runtime.ts) | 组装本次上下文，注入模型、记忆读取和工作区，控制调用步数、时限、取消和资源释放 | 真实 VM 入口替换 [local/guest.ts](../ts/packages/runtime/src/local/guest.ts) 的模拟实现 |
 | [loop](../ts/packages/runtime/src/loop.ts) 与 [agent-core](../ts/packages/agent-core/) | PA 适配层保留历史与模型原始响应。本地核心负责通用推理与工具参数校验 | 企业策略放在适配层之外，源码升级保留[第三方声明](../THIRD_PARTY_NOTICES.md) |
 | [model](../ts/packages/model/src/) | 模型类型与已有兼容客户端，支持旧 PoC 复用 | 模型网关、流式事件、费用、引用、推理项回放 |
-| [memory](../ts/packages/memory/src/recall.ts) | 先限定可查分区才检索。个人只查个人与本轮，协作只查获准 Room、当前角色与本轮，专业执行另查匹配的 Worker 版本 | 由存储服务先按委托和资料权限过滤，再接 pgvector。后续写入和发布单独授权 |
+| [memory](../ts/packages/memory/src/recall.ts) | 先限定可查分区才检索。个人只查个人与本轮，协作只查获准 Room、当前角色与本轮，专业执行另查匹配的 Worker 版本。拒绝分区错配和未生效结果，按预算只取版本引用与摘要 | 由存储服务先按委托和资料权限过滤，再接 pgvector。后续写入和发布单独授权 |
 | [workspace](../ts/packages/workspace/src/workspace.ts) | 每次尝试独立打开、清理副本，提供具名工具，Runtime 只暴露授权交集 | 增加项目基线检出、工件提交、检查点和版本控制 |
 | [tools](../ts/packages/tools/src/) | 从旧路径拆出的网页工具与来源处理 | 后续分别迁移浏览器、文件、执行、搜索与连接器。工具执行端需要核对当前授权 |
 

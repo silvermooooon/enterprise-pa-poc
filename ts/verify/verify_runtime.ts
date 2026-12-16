@@ -34,8 +34,11 @@ const ports: RuntimePorts = {
   model,
   memory: { async search(p) {
     reads.push(p.kind);
-    if (p.kind === "personal") return ["private-marker"];
-    if (p.kind === "worker") return ["worker-marker"];
+    if (p.kind === "personal" || p.kind === "worker") {
+      return [{ partition: p, state: "active", ref: "evidence-v2",
+        summary: p.kind === "personal" ? "private-marker" : "worker-marker",
+        raw: "hidden-source" }];
+    }
     return [];
   } },
   workspaces: { async open() {
@@ -53,7 +56,17 @@ for (const [scope, expected] of [
   assert.deepEqual(reads, expected);
   assert.equal(res.output.includes("private-marker"), scope === personal);
   assert.equal(res.output.includes("worker-marker"), scope === worker);
+  assert.equal(res.output.includes("evidence-v2"), scope !== room);
+  assert.doesNotMatch(res.output, /hidden-source|alice|project/);
 }
+await assert.rejects(execute(parseRun({ ...base, scope: room }), {
+  ...ports,
+  memory: { async search(partition) {
+    return partition.kind === "room" ? [{ partition: { kind: "personal", ...actor },
+      state: "active", ref: "private", summary: "private-marker" }] : [];
+  } },
+}), /^Error: invalid memory result$/);
+assert.equal(closed, 3, "wrong partition must stop execution before opening a workspace");
 await assert.rejects(execute(parseRun({ ...base, scope: room, tools: ["write"] }), ports), /invalid tool grant/);
 await assert.rejects(execute(parseRun({ ...base, scope: worker, deadline_ms: 1 }), ports), /expired/);
 model.complete = async () => ({ provider: "fixture", model: "test", content: "",
