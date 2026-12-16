@@ -22,6 +22,7 @@ type API struct {
 	Runs         dispatch.Service
 	Items        work.Service
 	Messages     im.Client
+	Activity     *ActivityFeed
 }
 
 type handler func(access.Actor, *http.Request) (any, error)
@@ -38,7 +39,7 @@ func decode(r *http.Request, input any) error {
 func (api API) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
-	bind := func(pattern string, fn handler) {
+	bind := func(pattern, action string, fn handler) {
 		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
 			token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 			if !ok || token == "" {
@@ -69,26 +70,27 @@ func (api API) Handler() http.Handler {
 				}
 				return
 			}
+			api.Activity.record(actor, action)
 			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set("Cache-Control", "no-store")
 			_ = json.NewEncoder(w).Encode(result)
 		})
 	}
-	bind("POST /pa/v1/personal/turns", func(a access.Actor, r *http.Request) (any, error) {
+	bind("POST /pa/v1/personal/turns", "personal_turn", func(a access.Actor, r *http.Request) (any, error) {
 		var body struct{ Input string }
 		if err := decode(r, &body); err != nil {
 			return nil, err
 		}
 		return api.Runs.Chat(r.Context(), a, access.Binding{}, body.Input)
 	})
-	bind("POST /pa/v1/rooms/{room}/turns", func(a access.Actor, r *http.Request) (any, error) {
+	bind("POST /pa/v1/rooms/{room}/turns", "room_turn", func(a access.Actor, r *http.Request) (any, error) {
 		var body struct{ Input, Role string }
 		if err := decode(r, &body); err != nil {
 			return nil, err
 		}
 		return api.Runs.Chat(r.Context(), a, access.Binding{Room: r.PathValue("room"), Role: body.Role}, body.Input)
 	})
-	bind("POST /pa/v1/conversations/{conversation}/messages", func(a access.Actor, r *http.Request) (any, error) {
+	bind("POST /pa/v1/conversations/{conversation}/messages", "", func(a access.Actor, r *http.Request) (any, error) {
 		var body struct{ ID, Text string }
 		if decode(r, &body) != nil || body.ID == "" || strings.TrimSpace(body.Text) == "" {
 			return nil, access.ErrInvalid
@@ -99,24 +101,24 @@ func (api API) Handler() http.Handler {
 		id, err := api.Messages.Send(r.Context(), im.Message{ID: body.ID, Conversation: r.PathValue("conversation"), Sender: a, Text: body.Text, Source: "human"})
 		return map[string]string{"message": id}, err
 	})
-	bind("POST /pa/v1/rooms/{room}/items", func(a access.Actor, r *http.Request) (any, error) {
+	bind("POST /pa/v1/rooms/{room}/items", "item_create", func(a access.Actor, r *http.Request) (any, error) {
 		var body struct{ Goal string }
 		if err := decode(r, &body); err != nil {
 			return nil, err
 		}
 		return api.Items.Create(r.Context(), a, r.PathValue("room"), body.Goal)
 	})
-	bind("GET /pa/v1/rooms/{room}/items/{item}", func(a access.Actor, r *http.Request) (any, error) {
+	bind("GET /pa/v1/rooms/{room}/items/{item}", "", func(a access.Actor, r *http.Request) (any, error) {
 		return api.Items.Get(r.Context(), a, access.Binding{Room: r.PathValue("room"), Role: r.URL.Query().Get("role")}, r.PathValue("item"))
 	})
-	bind("POST /pa/v1/rooms/{room}/items/{item}/execute", func(a access.Actor, r *http.Request) (any, error) {
+	bind("POST /pa/v1/rooms/{room}/items/{item}/execute", "item_execute", func(a access.Actor, r *http.Request) (any, error) {
 		var body struct{ Revision int }
 		if err := decode(r, &body); err != nil {
 			return nil, err
 		}
 		return api.Items.Execute(r.Context(), a, r.PathValue("room"), r.PathValue("item"), body.Revision)
 	})
-	bind("POST /pa/v1/rooms/{room}/items/{item}/approve", func(a access.Actor, r *http.Request) (any, error) {
+	bind("POST /pa/v1/rooms/{room}/items/{item}/approve", "item_approve", func(a access.Actor, r *http.Request) (any, error) {
 		var body struct {
 			Revision int
 			Artifact string

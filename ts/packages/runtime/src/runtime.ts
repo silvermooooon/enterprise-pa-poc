@@ -1,4 +1,5 @@
 import type { ChatMessage, LLMProvider } from "../../model/src/types.ts";
+import type { ModelCallFeed } from "./observation.ts";
 import { runLoop } from "./loop.ts";
 import { recall, type MemoryReader } from "../../memory/src/recall.ts";
 import type { Receipt, Run } from "../../contracts/src/run.ts";
@@ -6,6 +7,7 @@ import type { Workspaces } from "../../workspace/src/workspace.ts";
 
 export interface RuntimePorts {
   model: LLMProvider;
+  modelCalls?: ModelCallFeed;
   memory: MemoryReader;
   workspaces: Workspaces;
 }
@@ -36,7 +38,8 @@ export async function execute(request: Run, ports: RuntimePorts, cancel?: AbortS
     const used: string[] = [];
     let steps = 0;
     const output = await runLoop({
-      provider: ports.model, history, signal,
+      provider: ports.modelCalls?.observe(ports.model, request) ?? ports.model,
+      history, signal,
       maxSteps: request.max_steps, tools: [...tools.values()].map(t => t.definition),
       preparePrompt: () => [...history],
       shouldStop: () => signal.aborted,

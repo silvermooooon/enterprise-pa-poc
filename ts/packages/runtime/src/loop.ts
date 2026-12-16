@@ -2,8 +2,10 @@ import { runAgentLoop, type AgentTool } from "../../agent-core/index.ts";
 import { createAssistantMessageEventStream, type AssistantMessage, type JsonObject } from "../../agent-core/model/index.ts";
 import type { ChatMessage, LLMProvider, LLMResponse, ToolCall, ToolDef } from "../../model/src/types.ts";
 
+export type LoopProvider = Pick<LLMProvider, "name" | "model" | "apiMode" | "complete">;
+
 interface TurnOptions {
-  provider: LLMProvider;
+  provider: LoopProvider;
   history: ChatMessage[];
   tools: ToolDef[];
   maxSteps: number;

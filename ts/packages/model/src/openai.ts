@@ -44,6 +44,13 @@ interface ResponsesOutputItem extends Record<string, unknown> {
   };
 }
 
+function reportedUsage(input?: number, output?: number, total?: number): LLMUsage | undefined {
+  if (input === undefined || output === undefined) return undefined;
+  const sum = total === undefined ? input + output : total;
+  if (![input, output, sum].every(n => Number.isSafeInteger(n) && n >= 0)) return undefined;
+  return { input_tokens: input, output_tokens: output, total_tokens: sum };
+}
+
 interface ResponsesApiPayload {
   id?: string;
   output?: ResponsesOutputItem[];
@@ -362,13 +369,7 @@ export class OpenAICompatibleProvider implements LLMProvider {
     const content =
       textParts.join("\n").trim() ||
       (typeof data.output_text === "string" ? sanitizeUrlsInText(data.output_text) : "");
-    const usage: LLMUsage | undefined = data.usage
-      ? {
-          input_tokens: Number(data.usage.input_tokens ?? 0),
-          output_tokens: Number(data.usage.output_tokens ?? 0),
-          total_tokens: Number(data.usage.total_tokens ?? 0),
-        }
-      : undefined;
+    const usage = reportedUsage(data.usage?.input_tokens, data.usage?.output_tokens, data.usage?.total_tokens);
 
     return {
       content,
@@ -459,13 +460,7 @@ export class OpenAICompatibleProvider implements LLMProvider {
       } catch {}
       return { id: tc.id, name: tc.function.name, arguments: args };
     });
-    const usage: LLMUsage | undefined = data.usage
-      ? {
-          input_tokens: Number(data.usage.prompt_tokens ?? 0),
-          output_tokens: Number(data.usage.completion_tokens ?? 0),
-          total_tokens: Number(data.usage.total_tokens ?? 0),
-        }
-      : undefined;
+    const usage = reportedUsage(data.usage?.prompt_tokens, data.usage?.completion_tokens, data.usage?.total_tokens);
     return {
       content: msg?.content ?? "",
       tool_calls: toolCalls,

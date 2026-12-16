@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { parseRun } from "../packages/contracts/src/run.ts";
+import { OpenAICompatibleProvider } from "../packages/model/src/openai.ts";
 import type { LLMProvider } from "../packages/model/src/types.ts";
+import { ModelCallFeed } from "../packages/runtime/src/observation.ts";
 import { execute, type RuntimePorts } from "../packages/runtime/src/runtime.ts";
 
 const base = {
@@ -62,3 +64,55 @@ assert.equal(attempt.steps, 2);
 assert.equal(executed, 0);
 assert.equal(closed, 5);
 console.log("PASS · wire validation, scoped retrieval, tool grants, budget and cleanup");
+
+const feed = new ModelCallFeed(2);
+const observed = { ...ports, modelCalls: feed };
+const request = parseRun({ ...base, scope: worker, tools: ["write"] });
+let calls = 0;
+model.complete = async () => ++calls === 1
+  ? { provider: "fixture", model: "test", content: "", tool_calls: [{ id: "call", name: "write", arguments: {} }] }
+  : { provider: "fixture", model: "test", content: "private-result", tool_calls: [],
+      usage: { input_tokens: 12, output_tokens: 5, total_tokens: 17, extra: "private" } };
+assert.equal((await execute(request, observed)).output, "private-result");
+assert.equal((await execute(request, observed)).output, "private-result");
+assert.equal(feed.dropped, 1);
+const batch = feed.drain();
+assert.deepEqual(batch.map(e => [e.run, e.attempt, e.ordinal, e.mode, e.outcome, e.usage?.total_tokens]),
+  [["run", "attempt", 1, "worker", "ok", undefined], ["run", "attempt", 2, "worker", "ok", 17]]);
+assert.doesNotMatch(JSON.stringify(batch), /private|alice|project|prompt|worker-marker/);
+
+const failure = new Error("private-detail");
+model.complete = async () => { throw failure; };
+await assert.rejects(execute(request, observed), failure);
+const stop = new AbortController();
+model.complete = async () => { stop.abort(failure); throw failure; };
+await assert.rejects(execute(request, observed, stop.signal), failure);
+const errors = feed.drain();
+assert.deepEqual(errors.map(e => e.outcome), ["error", "cancelled"]);
+assert.doesNotMatch(JSON.stringify(errors), /private/);
+const timeout = new AbortController();
+const expired = new DOMException("expired", "TimeoutError");
+model.complete = async () => { timeout.abort(expired); throw expired; };
+await assert.rejects(execute(request, observed, timeout.signal), expired);
+assert.deepEqual(feed.drain().map(e => e.outcome), ["timeout"]);
+console.log("PASS · bounded model call observations, missing usage, errors, cancellation, and privacy");
+
+const fetchBefore = globalThis.fetch;
+try {
+  for (const apiMode of ["chat", "responses"] as const) {
+    const provider = new OpenAICompatibleProvider({ apiMode, baseUrl: "https://example.invalid", apiKey: "fixture" });
+    const usage = apiMode === "chat" ? { prompt_tokens: 7, completion_tokens: 0 } : { input_tokens: 7, output_tokens: 0 };
+    for (const [raw, expected] of [
+      [undefined, undefined], [{ total_tokens: 7 }, undefined], [{ ...usage, total_tokens: -1 }, undefined],
+      [usage, { input_tokens: 7, output_tokens: 0, total_tokens: 7 }],
+      [{ ...usage, total_tokens: 9 }, { input_tokens: 7, output_tokens: 0, total_tokens: 9 }],
+    ] as const) {
+      globalThis.fetch = async () => Response.json({ usage: raw, output_text: "ok", choices: [{ message: { content: "ok" } }] });
+      const result = await provider.complete([{ role: "user", content: "test" }], []);
+      assert.deepEqual(result.usage, expected);
+    }
+  }
+} finally {
+  globalThis.fetch = fetchBefore;
+}
+console.log("PASS · Chat and Responses usage normalization with fixture payloads");
