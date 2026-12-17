@@ -5,14 +5,11 @@ package dreaming
 import (
 	"errors"
 	"sort"
+
+	"github.com/enterprise-pa/pa-core-poc/internal/journal"
 )
 
-// A personal partition has an Owner only. A project partition has a Room and
-// an Audience (a specific set of access restrictions), never a personal owner.
-type Partition struct {
-	Tenant, Owner  string
-	Room, Audience string
-}
+type Partition = journal.Partition
 
 type Kind string
 

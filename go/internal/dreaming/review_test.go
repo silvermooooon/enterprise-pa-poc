@@ -14,9 +14,11 @@ func TestPersonalWorkAcrossFollowups(t *testing.T) {
 	request := func(id, work, feature string) dreaming.Source {
 		return dreaming.Source{Partition: p, ID: id, Revision: 1, Allowed: true, Kind: dreaming.Request, WorkID: work, Feature: feature}
 	}
+	shape := dreaming.Shape{Kind: "report", Subject: "operations", Deliverable: "weekly-pack", Purpose: "exec-review"}
+	profiles := []dreaming.Profile{{Partition: p, ID: "operations", Shape: shape, Bindings: []string{"definition:ops", "lineage:exec"}}}
 	accepted := func(id, work, week string) dreaming.Outcome {
-		return dreaming.Outcome{Partition: p, OriginRequest: id, WorkID: work, Kind: "report", Target: "operations", Occurrence: week,
-			UserInitiated: true, Accepted: true, Retainable: true, FirstAcceptedAt: now, EvidenceRef: "artifact-" + work}
+		return dreaming.Outcome{Partition: p, OriginRequest: id, WorkID: work, Revision: 1, Shape: shape, Occurrence: week,
+			UserInitiated: true, Retainable: true, FirstAcceptedAt: now, Proof: dreaming.Proof{Basis: dreaming.Confirmed, Revision: 1, Ref: "artifact-" + work}}
 	}
 	series := suggestion.Series{Tenant: "corp", Owner: "a", Kind: "report", Target: "operations"}
 	turns := []dreaming.Source{
@@ -27,16 +29,21 @@ func TestPersonalWorkAcrossFollowups(t *testing.T) {
 	}
 	results := []dreaming.Outcome{accepted("1", "first", "w1"), accepted("4", "second", "w2"), accepted("7", "redo", "w2")}
 	third := accepted("5", "third", "w3")
+	results[0].Bindings = []string{"definition:ops"}
+	results[0].Shape = dreaming.Shape{}
+	results[1].Proof.Basis, results[1].Proof.Rule = dreaming.Checked, "complete-pack@1"
+	third.Bindings = []string{"lineage:exec"}
+	third.Proof.Basis, third.Proof.Rule = dreaming.Adopted, "published-final@3"
 	check := func(snapshot []dreaming.Outcome, expected int, invite bool) {
 		t.Helper()
-		review, err := dreaming.PreparePersonal(p, turns, snapshot)
+		review, err := dreaming.PreparePersonal(p, turns, snapshot, profiles)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if len(review.RequestsByWork["first"]) != 3 || review.FeatureUses["progress"] != 1 || len(review.Unlinked) != 1 {
 			t.Fatalf("lost or duplicated context: %+v", review)
 		}
-		if (review.AcceptedByWork["third"].EvidenceRef != "") != invite {
+		if invite && review.AcceptedByWork["third"].Proof.Ref != third.Proof.Ref {
 			t.Fatal("wrong evidence for third report")
 		}
 		got := suggestion.Evaluate(now, series, suggestion.History{}, review.Completions)
@@ -45,19 +52,32 @@ func TestPersonalWorkAcrossFollowups(t *testing.T) {
 		}
 	}
 	for _, change := range []func(*dreaming.Outcome){
-		func(r *dreaming.Outcome) { r.Accepted = false },
+		func(r *dreaming.Outcome) { r.Proof.Basis = "delivered" },
 		func(r *dreaming.Outcome) { r.UserInitiated = false },
 		func(r *dreaming.Outcome) { r.OriginRequest = "2" },
-		func(r *dreaming.Outcome) { r.EvidenceRef = "" },
+		func(r *dreaming.Outcome) { r.Proof.Ref = "" },
 		func(r *dreaming.Outcome) { r.Retainable = false },
 		func(r *dreaming.Outcome) { r.Occurrence = "" },
+		func(r *dreaming.Outcome) { r.Proof.Rule = "" },
+		func(r *dreaming.Outcome) { r.Revision++ },
+		func(r *dreaming.Outcome) { r.Shape.Subject = "sales" },
+		func(r *dreaming.Outcome) { r.Shape.Deliverable = "data-only" },
+		func(r *dreaming.Outcome) { r.Bindings = []string{"unrecognized"} },
 	} {
 		incomplete := third
 		change(&incomplete)
 		check(append(results, incomplete), 2, false)
 	}
+	check([]dreaming.Outcome{results[0], results[1], third}, 3, true)
 	results = append(results, third)
 	check(results, 3, true)
+	noClicks := append([]dreaming.Outcome(nil), results...)
+	for i := range noClicks {
+		if noClicks[i].Proof.Basis == dreaming.Confirmed {
+			noClicks[i].Proof.Basis, noClicks[i].Proof.Rule = dreaming.Checked, "complete-pack@1"
+		}
+	}
+	check(noClicks, 3, true)
 	revoked := request("5", "third", "report")
 	revoked.Revision, revoked.Allowed = 2, false
 	turns = append([]dreaming.Source{revoked}, turns...)
@@ -95,10 +115,10 @@ func TestPartitionMismatchRejectsBatch(t *testing.T) {
 			t.Fatal(other)
 		}
 	}
-	if _, err := dreaming.PreparePersonal(p, nil, []dreaming.Outcome{{Partition: room}}); err == nil {
+	if _, err := dreaming.PreparePersonal(p, nil, []dreaming.Outcome{{Partition: room}}, nil); err == nil {
 		t.Fatal("room outcome passed as personal")
 	}
-	if _, err := dreaming.PreparePersonal(room, nil, nil); err == nil {
+	if _, err := dreaming.PreparePersonal(room, nil, nil, nil); err == nil {
 		t.Fatal("room treated as owner")
 	}
 }
@@ -108,17 +128,17 @@ func TestCurrentSourceOrderAndConflicts(t *testing.T) {
 	start := dreaming.Source{Partition: p, Kind: dreaming.Request, ID: "z", Revision: 1, Position: 1, Allowed: true, WorkID: "weekly"}
 	follow := start
 	follow.ID, follow.Position = "a", 2
-	got, err := dreaming.PreparePersonal(p, []dreaming.Source{follow, start}, nil)
+	got, err := dreaming.PreparePersonal(p, []dreaming.Source{follow, start}, nil, nil)
 	if err != nil || got.RequestsByWork["weekly"][0] != start {
 		t.Fatal("request order must follow the source, not identifiers")
 	}
 	conflict := start
 	conflict.Allowed = false
-	if _, err := dreaming.PreparePersonal(p, []dreaming.Source{start, conflict}, nil); err == nil {
+	if _, err := dreaming.PreparePersonal(p, []dreaming.Source{start, conflict}, nil, nil); err == nil {
 		t.Fatal("conflicting revision accepted")
 	}
 	result := dreaming.Outcome{Partition: p, WorkID: "weekly"}
-	if _, err := dreaming.PreparePersonal(p, nil, []dreaming.Outcome{result, result}); err == nil {
+	if _, err := dreaming.PreparePersonal(p, nil, []dreaming.Outcome{result, result}, nil); err == nil {
 		t.Fatal("ambiguous task snapshot")
 	}
 }

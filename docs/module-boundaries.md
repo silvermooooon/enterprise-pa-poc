@@ -1,10 +1,10 @@
 # Enterprise PA 模块职责与开发入口
 
-先读[产品原意与总体架构](enterprise-pa-design.md)。本文对应当前可编译的结构，给每个后续功能指定落点、依赖方向和最小验收场景。R1 至 R10 沿用设计基线的编号。
+先读[产品原意与总体架构](enterprise-pa-design.md)。本文对应当前可编译的结构，给每个后续功能指定落点、依赖方向和最小验收场景。R1 至 R11 沿用设计基线的编号。
 
 当前有两个入口。**新增企业能力从 Go 的 pa-local 组合入口及 VM Runtime 开始**。旧 Web UI 与 TypeScript control-plane 继续运行已有 PoC，以便对照迁移。两条路径不互相转发，VM 服务不可用时新路径返回失败。新增模块无需全部部署成服务。
 
-**模块评审稿**　[01 持久调度与唤醒](modules/workflow.md)规定等待和投递的责任。[02 前后台与任务委派](modules/delegation.md)规定何时委派、复用个人流程、怎样交付成果及[如何观测与治理](modules/delegation.md#ops)。[03 Memory](modules/memory.md)管理证据、版本与失效。[04 异步确认与工作流建议](modules/confirmations.md)区分邀请、起草、保存及正式审批。[05 Dreaming](modules/dreaming.md)分别整理个人工作经历和项目长期经验。界面只参考 Orca 实机。下图显示已实现路径，评审稿中的异步接口尚未落地。
+**模块评审稿**　[01 持久调度与唤醒](modules/workflow.md)规定等待和投递的责任。[02 前后台与任务委派](modules/delegation.md)规定何时委派、复用个人流程、怎样交付成果及[如何观测与治理](modules/delegation.md#ops)。[03 Memory](modules/memory.md)管理证据、版本与失效。[04 异步确认与工作流建议](modules/confirmations.md)区分邀请、起草、保存及正式审批。[05 Dreaming](modules/dreaming.md)按分区和处理器整理个人工作经历和项目长期经验。[06 原始记录与回放](modules/journal.md)独立保留历史，供授权分析反复读取。界面只参考 Orca 实机。下图显示已实现路径，评审稿中的异步接口尚未落地。
 
 ## 1. 运行路径
 
@@ -43,7 +43,8 @@
 | 消息 | [im.Client](../go/internal/im/port.go) 发送、补读确认消息、按受众发布。适配端必须验证会话权限并映射群与 Room | 从聊天文本推定审批、把原生凭证给客户端 |
 | 事项和审批 | [work.Service](../go/internal/work/service.go) 持有 Policy 快照，检查状态与工件，要求 Store 原子提交，借 Executor 委派 | 调用具体 VM 驱动，按收到卡片的顺序决定审批 |
 | 专业能力 | [worker.Catalog](../go/internal/worker/worker.go) 解析版本、说明、基线及当前授权工具 | 常驻进程、成员个人密钥、自动扩大权限 |
-| Dreaming | [个人](../go/internal/dreaming/personal.go)关联请求与当前验收，[项目](../go/internal/dreaming/room.go)按策略和受众区分讨论与正式依据。尚未在 pa-local 装配 | 写入正式偏好或审批，跨模式合并来源，在控制面运行模型 |
+| Journal | [事件段](../go/internal/journal/segment.go)按分区封装与复原原始字节，当前只验证本地格式 | 解释工作含义、授予分析权限、把控制面普通日志当作历史 |
+| Dreaming | [处理器](../go/internal/dreaming/processor.go)按独立进度准备增量或回填。[工作识别](../go/internal/dreaming/recognition.go)核对系列和凭据。[个人](../go/internal/dreaming/personal.go)关联请求与当前验收，[项目](../go/internal/dreaming/room.go)按策略和受众区分讨论与正式依据。尚未在 pa-local 装配 | 写入正式偏好或审批，跨模式合并来源，在控制面运行模型 |
 | 工作流建议 | [suggestion](../go/internal/suggestion/policy.go) 根据已完成任务的结构化元数据与提醒历史判断资格。尚未在 pa-local 装配 | 读取会话、自动整理、决定是否保存或执行、自己发送通知 |
 | 可靠调度 | [workflow](../go/internal/workflow/ports.go) 定义持久事件、待投递队列、计划和 Temporal 客户端边界。参见 [Workflow 详细设计（评审稿）](modules/workflow.md) | 在工作流历史中写入私聊和工具原文，另造计时服务 |
 | 运行派发 | [dispatch.Service](../go/internal/dispatch/service.go) 解析当前授权、组装请求、施加预算、检查回执和返回资格 | 解释提示词、调用模型、替事项宣布批准 |
@@ -129,7 +130,8 @@ Alice 担任 project 的 lead 和 developer。Bob 与 Chen 担任 reviewer。使
 | R3、R7 聊天和前端 | 实现 im.Client，区分确认消息与命令。Web UI 按模式切换客户端与历史 | 普通消息不唤醒全群，重复回调和补拉只受理一次，不向客户端提供原生 Token |
 | R4、R6 事项持久化 | 实现 work.Store 与 workflow.Outbox，补操作号、证据和正式审计记录 | 版本、授权、决定与待发事件同事务生效，崩溃后可核对并恢复 |
 | R6 Temporal | 实现 workflow.Engine，增加独立消费进程、持久等待、定时计划和退回分支 | VM 休眠仍可触发，补跑按计划策略，过期计时器不推进新版本 |
-| R2、R4、R9 Dreaming | 接入确认消息、任务事实与独立增量批次。个人与项目各用自己的策略和权限 | 三轮追问只计一件工作，撤销后可重算。项目能在角色更替后继续，不触发任何个人邀请 |
+| R11 Journal | 接入持久接收、S3 清单、历史回放、删除治理和恢复核对 | 原消息、修订、实际运行输入与交付可独立还原，损坏或缺失有标记，热缓冲有硬上限 |
+| R2、R4、R9、R11 Dreaming | 接入确认消息、任务事实与独立增量批次。个人与项目各用自己的策略和权限 | 三轮追问只计一件工作，撤销后可重算。项目能在角色更替后继续，不触发任何个人邀请 |
 | R2、R5 记忆 | 接入受限读写、确认发布和撤销，后台整理复用相同分区 | 私密合成标记不进入协作候选、模型和日志，继任人只看到获准经验 |
 | R5 工作区与 Worker | 替换演示 Catalog 和 Workspaces，持久化项目工件与检查点 | 两人并行不覆盖，删除 VM 后可从获准版本恢复，冲突必须重新验证 |
 | R1、R8 Runtime | 接企业模型、对话历史、预算、浏览器接管、受控工具和长任务 | 不同领域真实任务能改向、取消、给出证据，记录耗时、调用次数和费用 |
