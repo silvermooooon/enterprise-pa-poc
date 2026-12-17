@@ -37,7 +37,7 @@ for (const [name, dependencies] of Object.entries(allowed)) {
 
 const go: Record<string, string[]> = {
   access: [], worker: ["access"], run: ["worker", "access"], im: ["access"],
-  workflow: [], work: ["access", "run", "workflow"],
+  suggestion: [], workflow: [], work: ["access", "run", "workflow"],
   dispatch: ["access", "run", "worker"], gateway: ["access", "dispatch", "im", "work"],
   "adapters/local": ["access", "worker", "work", "workflow"],
   "adapters/sandbox": ["run", "pkg/driver", "pkg/vsock"],

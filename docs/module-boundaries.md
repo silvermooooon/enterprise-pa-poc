@@ -4,7 +4,7 @@
 
 当前有两个入口。**新增企业能力从 Go 的 pa-local 组合入口及 VM Runtime 开始**。旧 Web UI 与 TypeScript control-plane 继续运行已有 PoC，以便对照迁移。两条路径不互相转发，VM 服务不可用时新路径返回失败。新增模块无需全部部署成服务。
 
-**模块评审稿**　[01 持久调度与唤醒](modules/workflow.md)规定等待和投递的责任。[02 前后台与任务委派](modules/delegation.md)规定何时委派、复用个人流程、怎样交付成果及[如何观测与治理](modules/delegation.md#ops)。[03 Memory 与 Dreaming](modules/memory.md)规定证据、版本和后台整理的边界。下图显示已实现路径，评审稿中的异步接口尚未落地。
+**模块评审稿**　[01 持久调度与唤醒](modules/workflow.md)规定等待和投递的责任。[02 前后台与任务委派](modules/delegation.md)规定何时委派、复用个人流程、怎样交付成果及[如何观测与治理](modules/delegation.md#ops)。[03 Memory 与 Dreaming](modules/memory.md)规定证据、版本和后台整理的边界。[04 异步确认与工作流建议](modules/confirmations.md)区分邀请、起草、保存及正式审批。下图显示已实现路径，评审稿中的异步接口尚未落地。
 
 ## 1. 运行路径
 
@@ -43,6 +43,7 @@
 | 消息 | [im.Client](../go/internal/im/port.go) 发送、补读确认消息、按受众发布。适配端必须验证会话权限并映射群与 Room | 从聊天文本推定审批、把原生凭证给客户端 |
 | 事项和审批 | [work.Service](../go/internal/work/service.go) 持有 Policy 快照，检查状态与工件，要求 Store 原子提交，借 Executor 委派 | 调用具体 VM 驱动，按收到卡片的顺序决定审批 |
 | 专业能力 | [worker.Catalog](../go/internal/worker/worker.go) 解析版本、说明、基线及当前授权工具 | 常驻进程、成员个人密钥、自动扩大权限 |
+| 工作流建议 | [suggestion](../go/internal/suggestion/policy.go) 根据已完成任务的结构化元数据与提醒历史判断资格。尚未在 pa-local 装配 | 读取会话、自动整理、决定是否保存或执行、自己发送通知 |
 | 可靠调度 | [workflow](../go/internal/workflow/ports.go) 定义持久事件、待投递队列、计划和 Temporal 客户端边界。参见 [Workflow 详细设计（评审稿）](modules/workflow.md) | 在工作流历史中写入私聊和工具原文，另造计时服务 |
 | 运行派发 | [dispatch.Service](../go/internal/dispatch/service.go) 解析当前授权、组装请求、施加预算、检查回执和返回资格 | 解释提示词、调用模型、替事项宣布批准 |
 | VM 协议与实现 | [run](../go/internal/run/contract.go) 定义请求和回执。[sandbox](../go/internal/adapters/sandbox/transport.go) 对接本地 VM，按成员复用个人 VM，协作按尝试使用临时独立 VM | 将平台报文、地址、执行文件路径泄漏给产品接口 |
@@ -130,6 +131,7 @@ Alice 担任 project 的 lead 和 developer。Bob 与 Chen 担任 reviewer。使
 | R2、R5 记忆 | 接入受限读写、确认发布和撤销，后台整理复用相同分区 | 私密合成标记不进入协作候选、模型和日志，继任人只看到获准经验 |
 | R5 工作区与 Worker | 替换演示 Catalog 和 Workspaces，持久化项目工件与检查点 | 两人并行不覆盖，删除 VM 后可从获准版本恢复，冲突必须重新验证 |
 | R1、R8 Runtime | 接企业模型、对话历史、预算、浏览器接管、受控工具和长任务 | 不同领域真实任务能改向、取消、给出证据，记录耗时、调用次数和费用 |
+| R9 异步确认 | 将任务完成事件接入 suggestion，持久化受众、修订与决定，列表与聊天共用同一条记录 | 多端重复确认只启动一次整理。拒绝或忽略不生成流程草稿，偏好确认前保持原值 |
 | R9 前后台与流程 | 分开执行身份和空间，委派个人任务，按版本复用定义 | 做周报期间可继续聊天、改向和取消。相同周期的有效任务可查询 |
 | R10 运行治理 | 接入有界采集、用量对账、受控动作审计和停派开关 | 可区分用户活动和系统唤醒，能发现统计丢失，停派不妨碍核对在途动作 |
 
